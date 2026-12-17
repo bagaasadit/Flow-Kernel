@@ -17,6 +17,7 @@
 #include <linux/spinlock.h>
 #include <linux/slab.h>
 #include <linux/io.h>
+#include <linux/ktime.h>
 #include <linux/ftrace.h>
 #include <linux/mm.h>
 #include <linux/msm_adreno_devfreq.h>
@@ -43,6 +44,23 @@ static DEFINE_SPINLOCK(suspend_lock);
  * frame length, but less than the idle timer.
  */
 #define CEILING			50000
+/*
+ * G4a-Hardened: 267 -> 355 MHz valley-escape assist and down-hysteresis.
+ *
+ * Breaks the 400-500+ ms 267 MHz valley on moderate active UI bursts while
+ * leaving >=355 MHz scaling on stock TZ and preserving <2% idle collapse.
+ *
+ * Anti-ping-pong invariant:
+ *   Worst-case busy drop across 267->355 MHz (starved 451->825 MHz DDR) is
+ *   451/825 = 0.547x -> 28% * 0.547 = 15.3% > VALLEY_DOWN_BUSY_PCT (14%).
+ *   VALLEY_DWELL_US (60 ms, < idle_timer 80 ms) bridges VSync/10ms phase dips
+ *   and rate-limits retries if thermally/manually clamped at min_level.
+ */
+#define VALLEY_UP_MIN_TOTAL_US	8000U	/* 10 ms call window minus wq jitter */
+#define VALLEY_UP_MIN_BUSY_US	2500U	/* reject <2.5 ms 2D cursor/blip noise */
+#define VALLEY_UP_BUSY_PCT	28U	/* catches 60fps >=4.7ms & 30fps >=9.3ms; clears YT(13%)/TikTok(20%) */
+#define VALLEY_DOWN_BUSY_PCT	14U	/* 14/28=0.500 < 451/825=0.547 -> ping-pong impossible */
+#define VALLEY_DWELL_US		60000ULL /* ~3.6 frames @60Hz, < 80ms idle_timer */
 #define TZ_RESET_ID		0x3
 #define TZ_UPDATE_ID		0x4
 #define TZ_INIT_ID		0x6
@@ -61,6 +79,7 @@ static DEFINE_SPINLOCK(suspend_lock);
 static u64 suspend_time;
 static u64 suspend_start;
 static unsigned long acc_total, acc_relative_busy;
+static ktime_t valley_hold_until;
 
 /*
  * Returns GPU suspend time in millisecond.
@@ -340,9 +359,14 @@ static int tz_get_target_freq(struct devfreq *devfreq, unsigned long *freq)
 	int result = 0;
 	struct devfreq_msm_adreno_tz_data *priv = devfreq->data;
 	struct devfreq_dev_status stats;
-	int val, level = 0;
+	int val = 0, level = 0;
+	int min_level, step_level;
 	unsigned int scm_data[4];
+	unsigned int reset_data[2] = {0, 0};
 	int context_count = 0;
+	u64 total_us, busy_us;
+	ktime_t now, hold_until;
+	bool burst_jump = false;
 
 	/* keeps stats.private_data == NULL   */
 	result = devfreq->profile->get_dev_status(devfreq->dev.parent, &stats);
@@ -386,9 +410,8 @@ static int tz_get_target_freq(struct devfreq *devfreq, unsigned long *freq)
 
 			priv->bin.total_time = 0;
 			priv->bin.busy_time = 0;
+			WRITE_ONCE(valley_hold_until, 0);
 			if (stats.current_frequency > min_freq) {
-				unsigned int reset_data[2] = {0, 0};
-
 				__secure_tz_reset_entry2(reset_data,
 						sizeof(reset_data),
 						priv->is_64);
@@ -404,6 +427,9 @@ static int tz_get_target_freq(struct devfreq *devfreq, unsigned long *freq)
 		return level;
 	}
 
+	total_us = (u64)priv->bin.total_time;
+	busy_us = priv->bin.busy_time > 0 ? (u64)priv->bin.busy_time : 0ULL;
+
 	/*
 	 * If there is an extended block of busy processing,
 	 * increase frequency.  Otherwise run the normal algorithm.
@@ -411,6 +437,7 @@ static int tz_get_target_freq(struct devfreq *devfreq, unsigned long *freq)
 	if (!priv->disable_busy_time_burst &&
 			priv->bin.busy_time > CEILING) {
 		val = -1 * level;
+		burst_jump = true;
 	} else {
 
 		scm_data[0] = level;
@@ -422,6 +449,54 @@ static int tz_get_target_freq(struct devfreq *devfreq, unsigned long *freq)
 	}
 	priv->bin.total_time = 0;
 	priv->bin.busy_time = 0;
+
+	if (devfreq->profile->max_state >= 2 && !burst_jump) {
+		min_level = (int)devfreq->profile->max_state - 1;
+		step_level = min_level - 1;
+
+		if (level == min_level && val >= 0) {
+			unsigned long step_freq =
+				devfreq->profile->freq_table[step_level];
+
+			if (!devfreq->max_freq ||
+			    step_freq <= devfreq->max_freq) {
+				now = ktime_get();
+				hold_until = READ_ONCE(valley_hold_until);
+				if (!ktime_before(now, hold_until) &&
+				    total_us >= VALLEY_UP_MIN_TOTAL_US &&
+				    busy_us >= VALLEY_UP_MIN_BUSY_US &&
+				    busy_us * 100ULL >=
+					total_us * VALLEY_UP_BUSY_PCT) {
+					val = -1;
+					__secure_tz_reset_entry2(reset_data,
+							sizeof(reset_data),
+							priv->is_64);
+					WRITE_ONCE(valley_hold_until,
+						ktime_add_us(now,
+							VALLEY_DWELL_US));
+				}
+			}
+		} else if (level == step_level && val > 0) {
+			now = ktime_get();
+			hold_until = READ_ONCE(valley_hold_until);
+			if (ktime_before(now, hold_until) ||
+			    busy_us * 100ULL >=
+				total_us * VALLEY_DOWN_BUSY_PCT) {
+				val = 0;
+				__secure_tz_reset_entry2(reset_data,
+						sizeof(reset_data),
+						priv->is_64);
+			} else {
+				WRITE_ONCE(valley_hold_until, 0);
+			}
+		} else if (level < step_level ||
+			   (level == step_level && val < 0) ||
+			   (level == min_level && val < -1)) {
+			WRITE_ONCE(valley_hold_until, 0);
+		}
+	} else if (burst_jump) {
+		WRITE_ONCE(valley_hold_until, 0);
+	}
 
 	/*
 	 * If the decision is to move to a different level, make sure the GPU
@@ -479,6 +554,7 @@ static int tz_start(struct devfreq *devfreq)
 	for (i = 0; adreno_tz_attr_list[i] != NULL; i++)
 		device_create_file(&devfreq->dev, adreno_tz_attr_list[i]);
 
+	WRITE_ONCE(valley_hold_until, 0);
 	return 0;
 }
 
@@ -489,6 +565,7 @@ static int tz_stop(struct devfreq *devfreq)
 	for (i = 0; adreno_tz_attr_list[i] != NULL; i++)
 		device_remove_file(&devfreq->dev, adreno_tz_attr_list[i]);
 
+	WRITE_ONCE(valley_hold_until, 0);
 	/* leaving the governor and cleaning the pointer to private data */
 	devfreq->data = NULL;
 	return 0;
@@ -503,6 +580,7 @@ static int tz_suspend(struct devfreq *devfreq)
 
 	priv->bin.total_time = 0;
 	priv->bin.busy_time = 0;
+	WRITE_ONCE(valley_hold_until, 0);
 	return 0;
 }
 
@@ -577,6 +655,7 @@ int msm_adreno_devfreq_init_tz(struct devfreq *devfreq)
 		return ret ? ret : -EINVAL;
 	}
 
+	WRITE_ONCE(valley_hold_until, 0);
 	return 0;
 }
 EXPORT_SYMBOL(msm_adreno_devfreq_init_tz);
