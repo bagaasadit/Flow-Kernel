@@ -524,6 +524,10 @@ struct mm_struct {
 		/* the number of CPUs using this mm_struct */
 		atomic_t nr_cpus;
 #endif
+#ifdef CONFIG_MEMCG
+		/* cached oom_score_adj of owner task for two-pass memcg reclaim */
+		short oom_score_adj;
+#endif
 	} lrugen;
 #endif
 } __randomize_layout;
@@ -632,6 +636,21 @@ static inline bool lru_gen_mm_is_active(struct mm_struct *mm)
 }
 
 #endif /* CONFIG_LRU_GEN */
+
+#if defined(CONFIG_LRU_GEN) && defined(CONFIG_MEMCG)
+static inline void lru_gen_set_mm_oom_adj(struct mm_struct *mm, short oom_adj)
+{
+	WRITE_ONCE(mm->lrugen.oom_score_adj, oom_adj);
+}
+void lru_gen_update_mm_oom_adj(struct mm_struct *mm, short oom_adj);
+#else
+static inline void lru_gen_set_mm_oom_adj(struct mm_struct *mm, short oom_adj)
+{
+}
+static inline void lru_gen_update_mm_oom_adj(struct mm_struct *mm, short oom_adj)
+{
+}
+#endif
 
 struct mmu_gather;
 extern void tlb_gather_mmu(struct mmu_gather *tlb, struct mm_struct *mm,

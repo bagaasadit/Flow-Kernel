@@ -319,11 +319,11 @@ compound_page_dtor * const compound_page_dtors[] = {
 int min_free_kbytes = 1024;
 int user_min_free_kbytes = -1;
 /*
- * Keep a ~112 MB kswapd hysteresis band on 5.6 GiB RAM even when Android
+ * Keep a ~72 MB kswapd hysteresis band on 5.6 GiB RAM even when Android
  * userspace writes 1 alongside extra_free_kbytes, giving kswapd async runway
- * during bursty allocations while keeping WMARK_LOW lean (~31 MB) for lmkd.
+ * during bursty allocations while keeping WMARK_LOW lean (~28.5 MB) for lmkd.
  */
-#define DEFAULT_WATERMARK_SCALE_FACTOR 200
+#define DEFAULT_WATERMARK_SCALE_FACTOR 125
 #define VENDOR_DISABLE_WSF_THRESHOLD 10
 int watermark_scale_factor = DEFAULT_WATERMARK_SCALE_FACTOR;
 

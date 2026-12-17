@@ -126,6 +126,11 @@ struct scan_control {
 	/* One of the zones is ready for compaction */
 	unsigned int compaction_ready:1;
 
+	/* Two-pass oom_score_adj-aware reclaim (1 = Pass 1 active, 0 = full/Pass 2) */
+	unsigned int protect_reclaim:1;
+	unsigned int protect_has_eligible:1;
+	int protect_adj;
+
 	/* Incremented by the number of inactive pages that were scanned */
 	unsigned long nr_scanned;
 
@@ -176,6 +181,10 @@ unsigned long sysctl_clean_min_kbytes __read_mostly = CONFIG_CLEAN_MIN_KBYTES;
  * From 0 .. 200.  Higher means more swappy.
  */
 int vm_swappiness = 100;
+int sysctl_reclaim_protect_adj __read_mostly = 900;
+
+#define RECLAIM_PASS1_MIN_PRIORITY	(DEF_PRIORITY - 4) /* prio 8 */
+#define RECLAIM_PASS1_MAX_ROUNDS	15		   /* max kswapd Pass-1 rounds */
 
 #ifdef CONFIG_OPLUS_MM_HACKS
 /*
@@ -235,6 +244,30 @@ static bool sane_reclaim(struct scan_control *sc)
 	return true;
 }
 #endif
+
+static inline bool should_use_reclaim_protect(struct scan_control *sc,
+					      int *protect_adj_out)
+{
+	int adj;
+
+	if (!IS_ENABLED(CONFIG_MEMCG) || !IS_ENABLED(CONFIG_LRU_GEN) ||
+	    mem_cgroup_disabled())
+		return false;
+	if (!global_reclaim(sc) || sc->hibernation_mode)
+		return false;
+	adj = READ_ONCE(sysctl_reclaim_protect_adj);
+	if (adj <= 0)
+		return false;
+	*protect_adj_out = adj;
+	return true;
+}
+
+static inline bool memcg_reclaim_protected(struct scan_control *sc,
+					   struct mem_cgroup *memcg)
+{
+	return sc->protect_reclaim &&
+	       mem_cgroup_is_reclaim_protected(memcg, sc->protect_adj);
+}
 
 /*
  * This misses isolated pages which are not accounted for to save counters.
@@ -2834,11 +2867,59 @@ static struct lru_gen_mm_list *get_mm_list(struct mem_cgroup *memcg)
 	return global_mm_list;
 }
 
+#ifdef CONFIG_MEMCG
+static void lru_gen_update_memcg_oom_adj(struct mem_cgroup *memcg)
+{
+	struct lru_gen_mm_list *mm_list;
+	struct mm_struct *mm;
+	short min_adj = OOM_SCORE_ADJ_MAX;
+
+	if (!memcg || mem_cgroup_is_root(memcg))
+		return;
+
+	mm_list = memcg->mm_list;
+	lockdep_assert_held(&mm_list->lock);
+
+	list_for_each_entry(mm, &mm_list->head, lrugen.list) {
+		short adj = READ_ONCE(mm->lrugen.oom_score_adj);
+
+		if (adj < min_adj)
+			min_adj = adj;
+	}
+
+	WRITE_ONCE(memcg->reclaim_oom_adj, min_adj);
+}
+
+void lru_gen_update_mm_oom_adj(struct mm_struct *mm, short oom_adj)
+{
+	struct mem_cgroup *memcg;
+
+	if (mem_cgroup_disabled())
+		return;
+
+	WRITE_ONCE(mm->lrugen.oom_score_adj, oom_adj);
+	smp_mb(); /* pairs with smp_mb__after_spinlock() in lru_gen_add_mm() */
+
+	rcu_read_lock();
+	memcg = READ_ONCE(mm->lrugen.memcg);
+	if (memcg && !mem_cgroup_is_root(memcg) && css_tryget(&memcg->css)) {
+		rcu_read_unlock();
+		spin_lock(&memcg->mm_list->lock);
+		lru_gen_update_memcg_oom_adj(memcg);
+		spin_unlock(&memcg->mm_list->lock);
+		mem_cgroup_put(memcg);
+		return;
+	}
+	rcu_read_unlock();
+}
+#endif
+
 void lru_gen_init_mm(struct mm_struct *mm)
 {
 	INIT_LIST_HEAD(&mm->lrugen.list);
 #ifdef CONFIG_MEMCG
 	mm->lrugen.memcg = NULL;
+	mm->lrugen.oom_score_adj = 0;
 #endif
 #ifndef CONFIG_ARCH_WANT_BATCHED_UNMAP_TLB_FLUSH
 	atomic_set(&mm->lrugen.nr_cpus, 0);
@@ -2857,7 +2938,13 @@ void lru_gen_add_mm(struct mm_struct *mm)
 	WRITE_ONCE(mm->lrugen.memcg, memcg);
 #endif
 	spin_lock(&mm_list->lock);
+#ifdef CONFIG_MEMCG
+	smp_mb__after_spinlock();
+#endif
 	list_add_tail(&mm->lrugen.list, &mm_list->head);
+#ifdef CONFIG_MEMCG
+	lru_gen_update_memcg_oom_adj(memcg);
+#endif
 	spin_unlock(&mm_list->lock);
 }
 
@@ -2865,7 +2952,8 @@ void lru_gen_del_mm(struct mm_struct *mm)
 {
 	int nid;
 #ifdef CONFIG_MEMCG
-	struct lru_gen_mm_list *mm_list = get_mm_list(mm->lrugen.memcg);
+	struct mem_cgroup *memcg = mm->lrugen.memcg;
+	struct lru_gen_mm_list *mm_list = get_mm_list(memcg);
 #else
 	struct lru_gen_mm_list *mm_list = get_mm_list(NULL);
 #endif
@@ -2883,12 +2971,15 @@ void lru_gen_del_mm(struct mm_struct *mm)
 	}
 
 	list_del_init(&mm->lrugen.list);
+#ifdef CONFIG_MEMCG
+	lru_gen_update_memcg_oom_adj(memcg);
+#endif
 
 	spin_unlock(&mm_list->lock);
 
 #ifdef CONFIG_MEMCG
-	mem_cgroup_put(mm->lrugen.memcg);
 	WRITE_ONCE(mm->lrugen.memcg, NULL);
+	mem_cgroup_put(memcg);
 #endif
 }
 
@@ -4401,7 +4492,9 @@ static void lru_gen_age_node(struct pglist_data *pgdat, struct scan_control *sc)
 	do {
 		struct lruvec *lruvec = mem_cgroup_lruvec(pgdat, memcg);
 
-		if (!mem_cgroup_low(sc->target_mem_cgroup, memcg) || sc->memcg_low_reclaim)
+		if (!memcg_reclaim_protected(sc, memcg) &&
+		    (!mem_cgroup_low(sc->target_mem_cgroup, memcg) ||
+		     sc->memcg_low_reclaim))
 			try_walk_mm_list(lruvec, sc);
 
 		cond_resched();
@@ -5279,6 +5372,9 @@ static inline bool should_continue_reclaim(struct pglist_data *pgdat,
 	if (!in_reclaim_compaction(sc))
 		return false;
 
+	if (sc->protect_reclaim && !nr_reclaimed)
+		return false;
+
 	/* Consider stopping depending on scan and reclaim activity */
 	if (sc->gfp_mask & __GFP_RETRY_MAYFAIL) {
 		/*
@@ -5344,17 +5440,27 @@ static bool shrink_node(pg_data_t *pgdat, struct scan_control *sc)
 			.pgdat = pgdat,
 			.priority = sc->priority,
 		};
+		/*
+		 * Use a private walk in Pass 1 so concurrent reclaimers cannot
+		 * split the hierarchy across /apps and /system and prematurely
+		 * abort Pass 1 with protect_has_eligible == 0.
+		 */
+		struct mem_cgroup_reclaim_cookie *cookie =
+			sc->protect_reclaim ? NULL : &reclaim;
 		unsigned long node_lru_pages = 0;
 		struct mem_cgroup *memcg;
 
 		nr_reclaimed = sc->nr_reclaimed;
 		nr_scanned = sc->nr_scanned;
 
-		memcg = mem_cgroup_iter(root, NULL, &reclaim);
+		memcg = mem_cgroup_iter(root, NULL, cookie);
 		do {
 			unsigned long lru_pages;
 			unsigned long reclaimed;
 			unsigned long scanned;
+
+			if (memcg_reclaim_protected(sc, memcg))
+				continue;
 
 			if (mem_cgroup_low(root, memcg)) {
 				if (!sc->memcg_low_reclaim) {
@@ -5368,15 +5474,19 @@ static bool shrink_node(pg_data_t *pgdat, struct scan_control *sc)
 			scanned = sc->nr_scanned;
 			shrink_node_memcg(pgdat, memcg, sc, &lru_pages);
 			node_lru_pages += lru_pages;
+			if (sc->protect_reclaim &&
+			    lru_pages >= (1UL << RECLAIM_PASS1_MIN_PRIORITY))
+				sc->protect_has_eligible = 1;
 
-			if (memcg)
+			if (memcg && !sc->protect_reclaim)
 				shrink_slab(sc->gfp_mask, pgdat->node_id,
 					    memcg, sc->priority);
 
 			/* Record the group's reclaim efficiency */
-			vmpressure(sc->gfp_mask, memcg, false,
-				   sc->nr_scanned - scanned,
-				   sc->nr_reclaimed - reclaimed, sc->order);
+			if (!sc->protect_reclaim)
+				vmpressure(sc->gfp_mask, memcg, false,
+					   sc->nr_scanned - scanned,
+					   sc->nr_reclaimed - reclaimed, sc->order);
 
 			/*
 			 * Direct reclaim and kswapd have to scan all memory
@@ -5393,9 +5503,9 @@ static bool shrink_node(pg_data_t *pgdat, struct scan_control *sc)
 				mem_cgroup_iter_break(root, memcg);
 				break;
 			}
-		} while ((memcg = mem_cgroup_iter(root, memcg, &reclaim)));
+		} while ((memcg = mem_cgroup_iter(root, memcg, cookie)));
 
-		if (global_reclaim(sc))
+		if (global_reclaim(sc) && !sc->protect_reclaim)
 			shrink_slab(sc->gfp_mask, pgdat->node_id, NULL,
 				    sc->priority);
 
@@ -5407,9 +5517,10 @@ static bool shrink_node(pg_data_t *pgdat, struct scan_control *sc)
 		 * making the cost model (i.e. scan:free) different from that
 		 * of LRU.
 		 */
-		vmpressure(sc->gfp_mask, sc->target_mem_cgroup, true,
-			   sc->nr_scanned - nr_scanned,
-			   sc->nr_reclaimed - nr_reclaimed, sc->order);
+		if (!sc->protect_reclaim)
+			vmpressure(sc->gfp_mask, sc->target_mem_cgroup, true,
+				   sc->nr_scanned - nr_scanned,
+				   sc->nr_reclaimed - nr_reclaimed, sc->order);
 
 		if (reclaim_state) {
 			sc->nr_reclaimed += reclaim_state->reclaimed_slab;
@@ -5539,12 +5650,15 @@ static void shrink_zones(struct zonelist *zonelist, struct scan_control *sc)
 			 * scanned pages. This works for global memory pressure
 			 * and balancing, not for a memcg's limit.
 			 */
-			nr_soft_scanned = 0;
-			nr_soft_reclaimed = mem_cgroup_soft_limit_reclaim(zone->zone_pgdat,
-						sc->order, sc->gfp_mask,
-						&nr_soft_scanned);
-			sc->nr_reclaimed += nr_soft_reclaimed;
-			sc->nr_scanned += nr_soft_scanned;
+			if (!sc->protect_reclaim) {
+				nr_soft_scanned = 0;
+				nr_soft_reclaimed = mem_cgroup_soft_limit_reclaim(
+							zone->zone_pgdat,
+							sc->order, sc->gfp_mask,
+							&nr_soft_scanned);
+				sc->nr_reclaimed += nr_soft_reclaimed;
+				sc->nr_scanned += nr_soft_scanned;
+			}
 			/* need some check for avoid more shrink_zone() */
 		}
 
@@ -5600,19 +5714,31 @@ static unsigned long do_try_to_free_pages(struct zonelist *zonelist,
 					  struct scan_control *sc)
 {
 	int initial_priority = sc->priority;
+	unsigned int initial_may_writepage = sc->may_writepage;
 	pg_data_t *last_pgdat;
 	struct zoneref *z;
 	struct zone *zone;
-retry:
-	delayacct_freepages_start();
+	int protect_adj = 0;
+	bool pass1 = should_use_reclaim_protect(sc, &protect_adj);
+
+	if (pass1) {
+		sc->protect_reclaim = 1;
+		sc->protect_adj = protect_adj;
+	}
 
 	if (global_reclaim(sc))
 		__count_zid_vm_events(ALLOCSTALL, sc->reclaim_idx, 1);
 
+retry_low:
+	delayacct_freepages_start();
+
+retry_pass2:
 	do {
-		vmpressure_prio(sc->gfp_mask, sc->target_mem_cgroup,
-				sc->priority, sc->order);
+		if (!sc->protect_reclaim)
+			vmpressure_prio(sc->gfp_mask, sc->target_mem_cgroup,
+					sc->priority, sc->order);
 		sc->nr_scanned = 0;
+		sc->protect_has_eligible = 0;
 		shrink_zones(zonelist, sc);
 
 		if (sc->nr_reclaimed >= sc->nr_to_reclaim)
@@ -5621,6 +5747,13 @@ retry:
 		if (sc->compaction_ready)
 			break;
 
+		if (sc->protect_reclaim) {
+			if (!sc->protect_has_eligible ||
+			    sc->priority <= RECLAIM_PASS1_MIN_PRIORITY)
+				break;
+			continue;
+		}
+
 		/*
 		 * If we're getting trouble reclaiming, start doing
 		 * writepage even in laptop mode.
@@ -5628,6 +5761,16 @@ retry:
 		if (sc->priority < DEF_PRIORITY - 2)
 			sc->may_writepage = 1;
 	} while (--sc->priority >= 0);
+
+	if (pass1 && sc->nr_reclaimed < sc->nr_to_reclaim &&
+	    !sc->compaction_ready) {
+		pass1 = false;
+		sc->protect_reclaim = 0;
+		sc->memcg_low_skipped = 0;
+		sc->priority = initial_priority;
+		sc->may_writepage = initial_may_writepage;
+		goto retry_pass2;
+	}
 
 	last_pgdat = NULL;
 	for_each_zone_zonelist_nodemask(zone, z, zonelist, sc->reclaim_idx,
@@ -5650,9 +5793,10 @@ retry:
 	/* Untapped cgroup reserves?  Don't OOM, retry. */
 	if (sc->memcg_low_skipped) {
 		sc->priority = initial_priority;
+		sc->may_writepage = initial_may_writepage;
 		sc->memcg_low_reclaim = 1;
 		sc->memcg_low_skipped = 0;
-		goto retry;
+		goto retry_low;
 	}
 
 	return 0;
@@ -5934,7 +6078,8 @@ static void age_active_anon(struct pglist_data *pgdat,
 	do {
 		struct lruvec *lruvec = mem_cgroup_lruvec(pgdat, memcg);
 
-		if (inactive_list_is_low(lruvec, false, sc, true))
+		if (!memcg_reclaim_protected(sc, memcg) &&
+		    inactive_list_is_low(lruvec, false, sc, true))
 			shrink_active_list(SWAP_CLUSTER_MAX, lruvec,
 					   sc, LRU_ACTIVE_ANON);
 
@@ -6089,9 +6234,19 @@ static int balance_pgdat(pg_data_t *pgdat, int order, int classzone_idx)
 		.may_unmap = 1,
 		.may_swap = 1,
 	};
+	int protect_adj = 0;
+	int pass1_rounds = 0;
+	bool pass1 = should_use_reclaim_protect(&sc, &protect_adj);
+
+	if (pass1) {
+		sc.protect_reclaim = 1;
+		sc.protect_adj = protect_adj;
+	}
+
 	psi_memstall_enter(&pflags);
 	count_vm_event(PAGEOUTRUN);
 
+retry_pass2:
 	do {
 		unsigned long nr_reclaimed = sc.nr_reclaimed;
 		bool raise_priority = true;
@@ -6139,15 +6294,19 @@ static int balance_pgdat(pg_data_t *pgdat, int order, int classzone_idx)
 		 * If we're getting trouble reclaiming, start doing writepage
 		 * even in laptop mode.
 		 */
-		if (sc.priority < DEF_PRIORITY - 2)
+		if (!sc.protect_reclaim && sc.priority < DEF_PRIORITY - 2)
 			sc.may_writepage = 1;
 
 		/* Call soft limit reclaim before calling shrink_node. */
 		sc.nr_scanned = 0;
-		nr_soft_scanned = 0;
-		nr_soft_reclaimed = mem_cgroup_soft_limit_reclaim(pgdat, sc.order,
-						sc.gfp_mask, &nr_soft_scanned);
-		sc.nr_reclaimed += nr_soft_reclaimed;
+		sc.protect_has_eligible = 0;
+		if (!sc.protect_reclaim) {
+			nr_soft_scanned = 0;
+			nr_soft_reclaimed = mem_cgroup_soft_limit_reclaim(pgdat,
+						sc.order, sc.gfp_mask,
+						&nr_soft_scanned);
+			sc.nr_reclaimed += nr_soft_reclaimed;
+		}
 
 		/*
 		 * There should be no need to raise the scanning priority if
@@ -6168,16 +6327,37 @@ static int balance_pgdat(pg_data_t *pgdat, int order, int classzone_idx)
 
 		/* Check if kswapd should be suspending */
 		if (try_to_freeze() || kthread_should_stop())
-			break;
+			goto out;
 
 		/*
 		 * Raise priority if scanning rate is too low or there was no
 		 * progress in reclaiming pages
 		 */
 		nr_reclaimed = sc.nr_reclaimed - nr_reclaimed;
+		if (sc.protect_reclaim) {
+			if (!sc.protect_has_eligible ||
+			    ++pass1_rounds >= RECLAIM_PASS1_MAX_ROUNDS)
+				break;
+			if (sc.priority > RECLAIM_PASS1_MIN_PRIORITY) {
+				if (raise_priority || !nr_reclaimed)
+					sc.priority--;
+			} else if (nr_reclaimed < SWAP_CLUSTER_MAX) {
+				break;
+			}
+			continue;
+		}
+
 		if (raise_priority || !nr_reclaimed)
 			sc.priority--;
 	} while (sc.priority >= 1);
+
+	if (pass1) {
+		pass1 = false;
+		sc.protect_reclaim = 0;
+		sc.priority = DEF_PRIORITY;
+		sc.may_writepage = !laptop_mode;
+		goto retry_pass2;
+	}
 
 	if (!sc.nr_reclaimed)
 		pgdat->kswapd_failures++;

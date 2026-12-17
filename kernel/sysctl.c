@@ -1796,6 +1796,17 @@ static struct ctl_table vm_table[] = {
 		.extra1		= &zero,
 		.extra2		= &two_hundred,
 	},
+#if defined(CONFIG_MEMCG) && defined(CONFIG_LRU_GEN)
+	{
+		.procname	= "reclaim_protect_adj",
+		.data		= &sysctl_reclaim_protect_adj,
+		.maxlen		= sizeof(sysctl_reclaim_protect_adj),
+		.mode		= 0644,
+		.proc_handler	= proc_dointvec_minmax,
+		.extra1		= &zero,
+		.extra2		= &one_thousand,
+	},
+#endif
 #ifdef CONFIG_OPLUS_MM_HACKS
 	{
 	        .procname	= "direct_swappiness",

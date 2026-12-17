@@ -4367,6 +4367,9 @@ static struct mem_cgroup *mem_cgroup_alloc(void)
 	INIT_LIST_HEAD(&memcg->event_list);
 	spin_lock_init(&memcg->event_list_lock);
 	memcg->socket_pressure = jiffies;
+#ifdef CONFIG_LRU_GEN
+	memcg->reclaim_oom_adj = OOM_SCORE_ADJ_MAX;
+#endif
 #ifndef CONFIG_SLOB
 	memcg->kmemcg_id = -1;
 #endif
@@ -4422,6 +4425,9 @@ mem_cgroup_css_alloc(struct cgroup_subsys_state *parent_css)
 
 	/* The following stuff does not apply to the root */
 	if (!parent) {
+#ifdef CONFIG_LRU_GEN
+		memcg->reclaim_oom_adj = OOM_SCORE_ADJ_MIN;
+#endif
 		root_mem_cgroup = memcg;
 		return &memcg->css;
 	}
@@ -4468,6 +4474,9 @@ static void mem_cgroup_css_offline(struct cgroup_subsys_state *css)
 	spin_unlock(&memcg->event_list_lock);
 
 	memcg->low = 0;
+#ifdef CONFIG_LRU_GEN
+	WRITE_ONCE(memcg->reclaim_oom_adj, OOM_SCORE_ADJ_MAX);
+#endif
 
 	memcg_offline_kmem(memcg);
 	wb_memcg_offline(memcg);
@@ -5238,18 +5247,14 @@ static void mem_cgroup_move_task(void)
 static void mem_cgroup_attach(struct cgroup_taskset *tset)
 {
 	struct cgroup_subsys_state *css;
-	struct task_struct *task = NULL;
+	struct task_struct *task;
 
-	cgroup_taskset_for_each_leader(task, css, tset)
-		break;
-
-	if (!task)
-		return;
-
-	task_lock(task);
-	if (task->mm && task->mm->owner == task)
-		lru_gen_migrate_mm(task->mm);
-	task_unlock(task);
+	cgroup_taskset_for_each(task, css, tset) {
+		task_lock(task);
+		if (task->mm && task->mm->owner == task)
+			lru_gen_migrate_mm(task->mm);
+		task_unlock(task);
+	}
 }
 #else
 static void mem_cgroup_attach(struct cgroup_taskset *tset)

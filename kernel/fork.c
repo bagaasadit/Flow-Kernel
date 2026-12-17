@@ -2123,6 +2123,7 @@ static __latent_entropy struct task_struct *copy_process(
 	if (IS_ENABLED(CONFIG_LRU_GEN) && !(clone_flags & CLONE_VM) && p->mm) {
 		/* Register mm under cgroup_threadgroup_rwsem before memcg migration can race */
 		task_lock(p);
+		lru_gen_set_mm_oom_adj(p->mm, READ_ONCE(p->signal->oom_score_adj));
 		lru_gen_add_mm(p->mm);
 		task_unlock(p);
 	}

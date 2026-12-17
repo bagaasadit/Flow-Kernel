@@ -30,6 +30,7 @@
 #include <linux/vmstat.h>
 #include <linux/writeback.h>
 #include <linux/page-flags.h>
+#include <uapi/linux/oom.h>
 
 struct mem_cgroup;
 struct page;
@@ -207,6 +208,9 @@ struct mem_cgroup {
 
 	/* protected by memcg_oom_lock */
 	bool		oom_lock;
+#ifdef CONFIG_LRU_GEN
+	short		reclaim_oom_adj;
+#endif
 	int		under_oom;
 
 	int	swappiness;
@@ -448,6 +452,34 @@ static inline bool mem_cgroup_online(struct mem_cgroup *memcg)
 	if (mem_cgroup_disabled())
 		return true;
 	return !!(memcg->css.flags & CSS_ONLINE);
+}
+
+#ifdef CONFIG_LRU_GEN
+static inline short mem_cgroup_reclaim_adj(struct mem_cgroup *memcg)
+{
+	if (!memcg || mem_cgroup_is_root(memcg))
+		return OOM_SCORE_ADJ_MIN;
+	if (!mem_cgroup_online(memcg))
+		return OOM_SCORE_ADJ_MAX;
+	if ((memcg->css.cgroup &&
+	     READ_ONCE(memcg->css.cgroup->subtree_control)) ||
+	    css_has_online_children(&memcg->css))
+		return OOM_SCORE_ADJ_MIN;
+	return READ_ONCE(memcg->reclaim_oom_adj);
+}
+#else
+static inline short mem_cgroup_reclaim_adj(struct mem_cgroup *memcg)
+{
+	return OOM_SCORE_ADJ_MIN;
+}
+#endif
+
+static inline bool mem_cgroup_is_reclaim_protected(struct mem_cgroup *memcg,
+						   int protect_adj)
+{
+	if (!memcg || mem_cgroup_disabled() || protect_adj <= 0)
+		return false;
+	return mem_cgroup_reclaim_adj(memcg) < protect_adj;
 }
 
 /*
@@ -883,6 +915,17 @@ static inline struct mem_cgroup *lruvec_memcg(struct lruvec *lruvec)
 static inline bool mem_cgroup_online(struct mem_cgroup *memcg)
 {
 	return true;
+}
+
+static inline short mem_cgroup_reclaim_adj(struct mem_cgroup *memcg)
+{
+	return OOM_SCORE_ADJ_MIN;
+}
+
+static inline bool mem_cgroup_is_reclaim_protected(struct mem_cgroup *memcg,
+						   int protect_adj)
+{
+	return false;
 }
 
 static inline unsigned long

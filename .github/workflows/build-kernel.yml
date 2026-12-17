@@ -433,7 +433,7 @@ jobs:
             fail=1
           fi
 
-          # Flow Kernel: verify uclamp cgroup init, compaction cursors/yield, bounded zsmalloc shrinker, WSF=200, TTL=2000, GMU no-nap
+          # Flow Kernel: verify uclamp cgroup init, compaction cursors/yield, bounded zsmalloc shrinker, WSF=125, TTL=2000, M4a reclaim protect, GMU no-nap
           if grep -qF 'tg->uclamp_req[clamp_id].value >' kernel/sched/core.c; then
             echo "  ok   kernel/sched/core.c clamps child cgroup effective uclamp to request"
           else
@@ -457,10 +457,19 @@ jobs:
             fail=1
           fi
 
-          if grep -qE '^#define DEFAULT_WATERMARK_SCALE_FACTOR 200$' mm/page_alloc.c; then
-            echo "  ok   mm/page_alloc.c uses DEFAULT_WATERMARK_SCALE_FACTOR 200"
+          if grep -qE '^#define DEFAULT_WATERMARK_SCALE_FACTOR 125$' mm/page_alloc.c; then
+            echo "  ok   mm/page_alloc.c uses DEFAULT_WATERMARK_SCALE_FACTOR 125"
           else
-            echo "::error::mm/page_alloc.c must define DEFAULT_WATERMARK_SCALE_FACTOR 200"
+            echo "::error::mm/page_alloc.c must define DEFAULT_WATERMARK_SCALE_FACTOR 125"
+            fail=1
+          fi
+
+          if grep -qE '^int sysctl_reclaim_protect_adj __read_mostly = 900;$' mm/vmscan.c && \
+             grep -qF '"reclaim_protect_adj"' kernel/sysctl.c && \
+             grep -qF 'lru_gen_update_mm_oom_adj' fs/proc/base.c; then
+            echo "  ok   M4a-Hardened two-pass oom_score_adj reclaim verified (default adj=900)"
+          else
+            echo "::error::M4a-Hardened reclaim_protect_adj or lru_gen_update_mm_oom_adj hook missing"
             fail=1
           fi
 

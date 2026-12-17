@@ -1039,16 +1039,27 @@ static int __set_oom_adj(struct file *file, int oom_adj, bool legacy)
 		}
 	}
 
+	WRITE_ONCE(task->signal->oom_score_adj, (short)oom_adj);
+	if (!legacy && has_capability_noaudit(current, CAP_SYS_RESOURCE))
+		task->signal->oom_score_adj_min = (short)oom_adj;
+	trace_oom_score_adj_update(task);
+	/*
+	 * Pair with complete_vfork_done(), exec_mmap(), and copy_process() so
+	 * a concurrent mm install cannot miss this oom_score_adj update.
+	 */
+	smp_mb();
+
 	/*
 	 * Make sure we will check other processes sharing the mm if this is
-	 * not vfrok which wants its own oom_score_adj.
-	 * pin the mm so it doesn't go away and get reused after task_unlock
+	 * not vfork which wants its own oom_score_adj.
+	 * Pin the mm so it doesn't go away and get reused after task_unlock.
 	 */
-	if (!task->vfork_done) {
+	if (!READ_ONCE(task->vfork_done)) {
 		struct task_struct *p = find_lock_task_mm(task);
 
 		if (p) {
-			if (test_bit(MMF_MULTIPROCESS, &p->mm->flags)) {
+			if ((IS_ENABLED(CONFIG_MEMCG) && IS_ENABLED(CONFIG_LRU_GEN)) ||
+			    test_bit(MMF_MULTIPROCESS, &p->mm->flags)) {
 				mm = p->mm;
 				mmgrab(mm);
 			}
@@ -1056,32 +1067,30 @@ static int __set_oom_adj(struct file *file, int oom_adj, bool legacy)
 		}
 	}
 
-	task->signal->oom_score_adj = oom_adj;
-	if (!legacy && has_capability_noaudit(current, CAP_SYS_RESOURCE))
-		task->signal->oom_score_adj_min = (short)oom_adj;
-	trace_oom_score_adj_update(task);
-
 	if (mm) {
-		struct task_struct *p;
+		lru_gen_update_mm_oom_adj(mm, (short)oom_adj);
+		if (unlikely(test_bit(MMF_MULTIPROCESS, &mm->flags))) {
+			struct task_struct *p;
 
-		rcu_read_lock();
-		for_each_process(p) {
-			if (same_thread_group(task, p))
-				continue;
+			rcu_read_lock();
+			for_each_process(p) {
+				if (same_thread_group(task, p))
+					continue;
 
-			/* do not touch kernel threads or the global init */
-			if (p->flags & PF_KTHREAD || is_global_init(p))
-				continue;
+				/* do not touch kernel threads or the global init */
+				if (p->flags & PF_KTHREAD || is_global_init(p))
+					continue;
 
-			task_lock(p);
-			if (!p->vfork_done && process_shares_mm(p, mm)) {
-				p->signal->oom_score_adj = oom_adj;
-				if (!legacy && has_capability_noaudit(current, CAP_SYS_RESOURCE))
-					p->signal->oom_score_adj_min = (short)oom_adj;
+				task_lock(p);
+				if (!p->vfork_done && process_shares_mm(p, mm)) {
+					WRITE_ONCE(p->signal->oom_score_adj, (short)oom_adj);
+					if (!legacy && has_capability_noaudit(current, CAP_SYS_RESOURCE))
+						p->signal->oom_score_adj_min = (short)oom_adj;
+				}
+				task_unlock(p);
 			}
-			task_unlock(p);
+			rcu_read_unlock();
 		}
-		rcu_read_unlock();
 		mmdrop(mm);
 	}
 err_unlock:
