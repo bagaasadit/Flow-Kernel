@@ -466,10 +466,15 @@ jobs:
 
           if grep -qE '^int sysctl_reclaim_protect_adj __read_mostly = 900;$' mm/vmscan.c && \
              grep -qF '"reclaim_protect_adj"' kernel/sysctl.c && \
-             grep -qF 'lru_gen_update_mm_oom_adj' fs/proc/base.c; then
-            echo "  ok   M4a-Hardened two-pass oom_score_adj reclaim verified (default adj=900)"
+             grep -qF 'lru_gen_update_mm_oom_adj' fs/proc/base.c && \
+             grep -qE '^#define RECLAIM_PASS1_MAX_ROUNDS[[:space:]]+12([[:space:]]|$)' mm/vmscan.c && \
+             grep -qF 'pgdat_wmark_ok(pgdat, 0, classzone_idx, WMARK_MIN)' mm/vmscan.c && \
+             ! sed -n '/^static void shrink_zones(/,/^static void snapshot_refaults(/p' mm/vmscan.c | grep -qF 'protect_reclaim' && \
+             ! sed -n '/^static unsigned long do_try_to_free_pages(/,/^static bool allow_direct_reclaim(/p' mm/vmscan.c | grep -qF 'protect_reclaim' && \
+             sed -n '/^static int balance_pgdat(/,/^static enum zone_type kswapd_classzone_idx(/p' mm/vmscan.c | grep -qF 'PAGE_ALLOC_COSTLY_ORDER'; then
+            echo "  ok   M4a-Hardened kswapd Pass-1 + direct-reclaim bypass verified (adj=900, rounds=12, WMARK_MIN/order bail)"
           else
-            echo "::error::M4a-Hardened reclaim_protect_adj or lru_gen_update_mm_oom_adj hook missing"
+            echo "::error::M4a-Hardened reclaim_protect_adj, kswapd bail-out, or direct-reclaim invariants missing"
             fail=1
           fi
 
