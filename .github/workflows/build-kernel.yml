@@ -467,14 +467,14 @@ jobs:
           if grep -qE '^int sysctl_reclaim_protect_adj __read_mostly = 900;$' mm/vmscan.c && \
              grep -qF '"reclaim_protect_adj"' kernel/sysctl.c && \
              grep -qF 'lru_gen_update_mm_oom_adj' fs/proc/base.c && \
-             grep -qE '^#define RECLAIM_PASS1_MAX_ROUNDS[[:space:]]+12([[:space:]]|$)' mm/vmscan.c && \
-             grep -qF 'pgdat_wmark_ok(pgdat, 0, classzone_idx, WMARK_MIN)' mm/vmscan.c && \
-             awk '/^static void shrink_zones\(/{in_fn=1; found=1} /^static void snapshot_refaults\(/{in_fn=0} in_fn && index($0,"protect_reclaim"){bad=1} END{exit !(found && !bad)}' mm/vmscan.c && \
-             awk '/^static unsigned long do_try_to_free_pages\(/{in_fn=1; found=1} /^static bool allow_direct_reclaim\(/{in_fn=0} in_fn && index($0,"protect_reclaim"){bad=1} END{exit !(found && !bad)}' mm/vmscan.c && \
-             awk '/^static int balance_pgdat\(/{in_fn=1} /^static enum zone_type kswapd_classzone_idx\(/{in_fn=0} in_fn && index($0,"PAGE_ALLOC_COSTLY_ORDER"){ok=1} END{exit !ok}' mm/vmscan.c; then
-            echo "  ok   M4a-Hardened kswapd Pass-1 + direct-reclaim bypass verified (adj=900, rounds=12, WMARK_MIN/order bail)"
+             grep -qE '^#define RECLAIM_PASS1_MAX_ROUNDS[[:space:]]+15([[:space:]]|$)' mm/vmscan.c && \
+             grep -qF 'sc->protect_reclaim ? NULL : &reclaim' mm/vmscan.c && \
+             awk '/^static void shrink_zones\(/{in_fn=1} /^static void snapshot_refaults\(/{in_fn=0} in_fn && index($0,"protect_reclaim"){ok=1} END{exit !ok}' mm/vmscan.c && \
+             awk '/^static unsigned long do_try_to_free_pages\(/{in_fn=1} /^static bool allow_direct_reclaim\(/{in_fn=0} in_fn && index($0,"protect_reclaim"){ok=1} END{exit !ok}' mm/vmscan.c && \
+             awk '/^static int balance_pgdat\(/{in_fn=1} /^static enum zone_type kswapd_classzone_idx\(/{in_fn=0} in_fn && index($0,"protect_reclaim"){p=1} in_fn && index($0,"RECLAIM_PASS1_MAX_ROUNDS"){r=1} END{exit !(p && r)}' mm/vmscan.c; then
+            echo "  ok   M4a-Hardened two-pass oom_score_adj reclaim verified (adj=900, rounds=15, private Pass-1 walk)"
           else
-            echo "::error::M4a-Hardened reclaim_protect_adj, kswapd bail-out, or direct-reclaim invariants missing"
+            echo "::error::M4a-Hardened two-pass reclaim_protect_adj, rounds=15, or private Pass-1 invariants missing"
             fail=1
           fi
 

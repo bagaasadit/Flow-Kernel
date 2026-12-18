@@ -184,7 +184,7 @@ int vm_swappiness = 100;
 int sysctl_reclaim_protect_adj __read_mostly = 900;
 
 #define RECLAIM_PASS1_MIN_PRIORITY	(DEF_PRIORITY - 4) /* prio 8 */
-#define RECLAIM_PASS1_MAX_ROUNDS	12		   /* max kswapd Pass-1 rounds */
+#define RECLAIM_PASS1_MAX_ROUNDS	15		   /* max kswapd Pass-1 rounds */
 
 #ifdef CONFIG_OPLUS_MM_HACKS
 /*
@@ -5650,12 +5650,15 @@ static void shrink_zones(struct zonelist *zonelist, struct scan_control *sc)
 			 * scanned pages. This works for global memory pressure
 			 * and balancing, not for a memcg's limit.
 			 */
-			nr_soft_scanned = 0;
-			nr_soft_reclaimed = mem_cgroup_soft_limit_reclaim(zone->zone_pgdat,
-						sc->order, sc->gfp_mask,
-						&nr_soft_scanned);
-			sc->nr_reclaimed += nr_soft_reclaimed;
-			sc->nr_scanned += nr_soft_scanned;
+			if (!sc->protect_reclaim) {
+				nr_soft_scanned = 0;
+				nr_soft_reclaimed = mem_cgroup_soft_limit_reclaim(
+							zone->zone_pgdat,
+							sc->order, sc->gfp_mask,
+							&nr_soft_scanned);
+				sc->nr_reclaimed += nr_soft_reclaimed;
+				sc->nr_scanned += nr_soft_scanned;
+			}
 			/* need some check for avoid more shrink_zone() */
 		}
 
@@ -5711,19 +5714,31 @@ static unsigned long do_try_to_free_pages(struct zonelist *zonelist,
 					  struct scan_control *sc)
 {
 	int initial_priority = sc->priority;
+	unsigned int initial_may_writepage = sc->may_writepage;
 	pg_data_t *last_pgdat;
 	struct zoneref *z;
 	struct zone *zone;
-retry:
-	delayacct_freepages_start();
+	int protect_adj = 0;
+	bool pass1 = should_use_reclaim_protect(sc, &protect_adj);
+
+	if (pass1) {
+		sc->protect_reclaim = 1;
+		sc->protect_adj = protect_adj;
+	}
 
 	if (global_reclaim(sc))
 		__count_zid_vm_events(ALLOCSTALL, sc->reclaim_idx, 1);
 
+retry_low:
+	delayacct_freepages_start();
+
+retry_pass2:
 	do {
-		vmpressure_prio(sc->gfp_mask, sc->target_mem_cgroup,
-				sc->priority, sc->order);
+		if (!sc->protect_reclaim)
+			vmpressure_prio(sc->gfp_mask, sc->target_mem_cgroup,
+					sc->priority, sc->order);
 		sc->nr_scanned = 0;
+		sc->protect_has_eligible = 0;
 		shrink_zones(zonelist, sc);
 
 		if (sc->nr_reclaimed >= sc->nr_to_reclaim)
@@ -5732,6 +5747,13 @@ retry:
 		if (sc->compaction_ready)
 			break;
 
+		if (sc->protect_reclaim) {
+			if (!sc->protect_has_eligible ||
+			    sc->priority <= RECLAIM_PASS1_MIN_PRIORITY)
+				break;
+			continue;
+		}
+
 		/*
 		 * If we're getting trouble reclaiming, start doing
 		 * writepage even in laptop mode.
@@ -5739,6 +5761,16 @@ retry:
 		if (sc->priority < DEF_PRIORITY - 2)
 			sc->may_writepage = 1;
 	} while (--sc->priority >= 0);
+
+	if (pass1 && sc->nr_reclaimed < sc->nr_to_reclaim &&
+	    !sc->compaction_ready) {
+		pass1 = false;
+		sc->protect_reclaim = 0;
+		sc->memcg_low_skipped = 0;
+		sc->priority = initial_priority;
+		sc->may_writepage = initial_may_writepage;
+		goto retry_pass2;
+	}
 
 	last_pgdat = NULL;
 	for_each_zone_zonelist_nodemask(zone, z, zonelist, sc->reclaim_idx,
@@ -5761,9 +5793,10 @@ retry:
 	/* Untapped cgroup reserves?  Don't OOM, retry. */
 	if (sc->memcg_low_skipped) {
 		sc->priority = initial_priority;
+		sc->may_writepage = initial_may_writepage;
 		sc->memcg_low_reclaim = 1;
 		sc->memcg_low_skipped = 0;
-		goto retry;
+		goto retry_low;
 	}
 
 	return 0;
@@ -6055,11 +6088,10 @@ static void age_active_anon(struct pglist_data *pgdat,
 }
 
 /*
- * Returns true if there is an eligible zone at or above @wmark for the
- * request order and classzone_idx
+ * Returns true if there is an eligible zone balanced for the request order
+ * and classzone_idx
  */
-static bool pgdat_wmark_ok(pg_data_t *pgdat, int order, int classzone_idx,
-			   enum zone_watermarks wmark)
+static bool pgdat_balanced(pg_data_t *pgdat, int order, int classzone_idx)
 {
 	int i;
 	unsigned long mark = -1;
@@ -6071,7 +6103,7 @@ static bool pgdat_wmark_ok(pg_data_t *pgdat, int order, int classzone_idx,
 		if (!managed_zone(zone))
 			continue;
 
-		mark = zone->watermark[wmark];
+		mark = high_wmark_pages(zone);
 		if (zone_watermark_ok_safe(zone, order, mark, classzone_idx))
 			return true;
 	}
@@ -6085,15 +6117,6 @@ static bool pgdat_wmark_ok(pg_data_t *pgdat, int order, int classzone_idx,
 		return true;
 
 	return false;
-}
-
-/*
- * Returns true if there is an eligible zone balanced for the request order
- * and classzone_idx
- */
-static bool pgdat_balanced(pg_data_t *pgdat, int order, int classzone_idx)
-{
-	return pgdat_wmark_ok(pgdat, order, classzone_idx, WMARK_HIGH);
 }
 
 /* Clear pgdat state for congested, dirty or under writeback. */
@@ -6259,12 +6282,6 @@ retry_pass2:
 		if (pgdat_balanced(pgdat, sc.order, classzone_idx))
 			goto out;
 
-		if (sc.protect_reclaim &&
-		    (sc.order > PAGE_ALLOC_COSTLY_ORDER ||
-		     READ_ONCE(pgdat->kswapd_order) > PAGE_ALLOC_COSTLY_ORDER ||
-		     !pgdat_wmark_ok(pgdat, 0, classzone_idx, WMARK_MIN)))
-			break;
-
 		/*
 		 * Do some background aging of the anon list, to give
 		 * pages a chance to be referenced before reclaiming. All
@@ -6318,7 +6335,7 @@ retry_pass2:
 		 */
 		nr_reclaimed = sc.nr_reclaimed - nr_reclaimed;
 		if (sc.protect_reclaim) {
-			if (!sc.protect_has_eligible || sc.order > 0 ||
+			if (!sc.protect_has_eligible ||
 			    ++pass1_rounds >= RECLAIM_PASS1_MAX_ROUNDS)
 				break;
 			if (sc.priority > RECLAIM_PASS1_MIN_PRIORITY) {
@@ -6337,7 +6354,6 @@ retry_pass2:
 	if (pass1) {
 		pass1 = false;
 		sc.protect_reclaim = 0;
-		sc.memcg_low_skipped = 0;
 		sc.priority = DEF_PRIORITY;
 		sc.may_writepage = !laptop_mode;
 		goto retry_pass2;
