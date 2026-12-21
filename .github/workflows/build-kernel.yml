@@ -37,9 +37,9 @@ env:
   CCACHE_COMPRESSLEVEL: 1
   KBUILD_BUILD_USER: bagaasadit
   KBUILD_BUILD_HOST: builder
-  BAKASU_APK_NAME: BakaSU_v1.0.0_35341-arm64-v8a-release.apk
-  BAKASU_APK_URL: https://github.com/Baka-SU/BakaSU/releases/download/v1.0.0/BakaSU_v1.0.0_35341-arm64-v8a-release.apk
-  BAKASU_APK_SHA256: 5c6bcda2f965bdefbdbb80ed4e9ebe0999c8619985beef4aee1c37bc4932a8da
+  BAKASU_APK_NAME: BakaSU_v4.2.0-rc3_35252-arm64-v8a-release.apk
+  BAKASU_APK_URL: https://github.com/bagaasadit/Flow-Kernel/releases/download/v1.2.0/BakaSU_v4.2.0-rc3_35252-arm64-v8a-release.apk
+  BAKASU_APK_SHA256: 43ccd6ec08844bf656b0800d84567c4f04412203446e6dada9570008f180fe25
 
 jobs:
   build:
@@ -220,7 +220,7 @@ jobs:
           # BakaSU computes KSU_VERSION as 30000 + commit count + 700 and its
           # Kbuild errors out when KernelSU/.git is missing.
           git clone --filter=blob:none https://github.com/Baka-SU/BakaSU KernelSU
-          git -C KernelSU checkout -q e5445ab1c8b64746736bcd84e1ffa5ec4454faa4
+          git -C KernelSU checkout -q 548d1dda060ca198823d8808804d01f5209ef4a9
           echo "BakaSU: $(git -C KernelSU log -1 --format='%h %s') ($(git -C KernelSU rev-list --count HEAD) commits)"
           echo "KSU_COMMIT=$(git -C KernelSU log -1 --format=%h)" >> "$GITHUB_ENV"
           test -e drivers/kernelsu/Kbuild || {
@@ -287,13 +287,13 @@ jobs:
               fi
             done
 
-            if grep -qE "^static const __u32 KERNEL_SU_UAPI_VERSION = 7;" \
+            if grep -qE "^static const __u32 KERNEL_SU_UAPI_VERSION = 6;" \
                  KernelSU/uapi/supercall.h 2>/dev/null || \
-               grep -qE "^static const __u32 KERNEL_SU_UAPI_VERSION = 7;" \
+               grep -qE "^static const __u32 KERNEL_SU_UAPI_VERSION = 6;" \
                  KernelSU/kernel/include/uapi/supercall.h 2>/dev/null; then
-              echo "  ok   BakaSU advertises uapi 7"
+              echo "  ok   BakaSU advertises uapi 6"
             else
-              echo "::error::BakaSU no longer advertises KERNEL_SU_UAPI_VERSION 7"
+              echo "::error::BakaSU no longer advertises KERNEL_SU_UAPI_VERSION 6"
               fail=1
             fi
 
@@ -521,17 +521,6 @@ jobs:
             fail=1
           fi
 
-          if ! grep -qF 'static int inode_doinit_with_dentry' security/selinux/hooks.c && \
-             ! grep -qF 'ksu_selinux_hide_running' security/selinux/hooks.c && \
-             grep -qF 'CMD_SUSFS_SET_SUS_PATH_UID_FILTER' include/linux/susfs_def.h && \
-             grep -qF 'void susfs_set_sus_path_uid_filter' fs/susfs.c && \
-             grep -qF 'void susfs_parse_sus_path_app_strings' fs/susfs.c; then
-            echo "  ok   BakaSU v1.0.0 SELinux/SUSFS kernel exports & sus_path_uid_filter verified"
-          else
-            echo "::error::BakaSU v1.0.0 SELinux export or SUSFS sus_path_uid_filter compatibility check failed"
-            fail=1
-          fi
-
           if grep -qE '^static unsigned long lru_gen_min_ttl_ms = 2000;$' mm/vmscan.c; then
             echo "  ok   mm/vmscan.c defaults lru_gen_min_ttl_ms = 2000"
           else
@@ -688,7 +677,6 @@ jobs:
             fi
             if [ "$FLOW_FLAVOR" = "BakaSU" ]; then
               for str in susfs_init susfs_open_redirect susfs_add_sus_path \
-                         susfs_set_sus_path_uid_filter \
                          susfs_spoof_uname ksu_handle_execveat "NoMount: Loaded successfully"; do
                 if grep -qa -- "$str" "$img"; then
                   echo "  ok   image contains '$str'"
