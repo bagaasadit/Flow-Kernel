@@ -178,6 +178,9 @@ fi
 # $KSU_REF here so both entry points compile the same driver; otherwise the
 # build silently uses the workflow pin and disagrees with the local default.
 if [ "$(git -C KernelSU rev-parse HEAD)" != "$(git -C KernelSU rev-parse "$KSU_REF^{commit}" 2>/dev/null)" ]; then
+    if ! git -C KernelSU cat-file -e "$KSU_REF^{commit}" 2>/dev/null; then
+        git -C KernelSU fetch -q origin "$KSU_REF" 2>/dev/null || git -C KernelSU fetch -q origin || { echo " Failed to fetch BakaSU $KSU_REF"; exit 1; }
+    fi
     git -C KernelSU checkout -q "$KSU_REF" || { echo " Failed to check out BakaSU $KSU_REF (shallow clone? rm -rf KernelSU)"; exit 1; }
 fi
 if [ ! -e drivers/kernelsu/Kbuild ]; then

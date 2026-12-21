@@ -350,7 +350,7 @@ static inline bool is_i_uid_not_allowed(uid_t i_uid) {
 	return likely(current_uid().val != i_uid);
 }
 
-bool susfs_is_uid_allowed_for_sus_path(uid_t uid);
+static bool susfs_is_uid_allowed_for_sus_path(uid_t uid);
 
 /* - Please note that path inside /sdcard will be still visible to MediaProvider module,
  *   since the uid of path like /sdcard/TWRP will be the uid of your MediaProvider module.
@@ -425,6 +425,7 @@ struct susfs_sus_path_uid_filter_bitmap {
 static struct susfs_sus_path_uid_filter_bitmap __rcu *sus_path_uid_filter_bitmap;
 static DEFINE_MUTEX(susfs_mutex_lock_sus_path_uid_filter);
 static char *susfs_sus_path_app_strings = NULL;
+static u64 susfs_sus_path_uid_filter_gen;
 static atomic_t susfs_sus_path_app_strings_running = ATOMIC_INIT(0);
 
 static bool susfs_is_valid_sus_path_app_name(const char *app_name) {
@@ -453,7 +454,9 @@ static int susfs_resolve_sus_path_app_uid(const char *app_name, uid_t *uid) {
 	char *line, *tmp, *p;
 	char *pkg_name, *uid_str;
 	loff_t pos = 0;
+	loff_t file_size;
 	size_t size;
+	ssize_t bytes_read;
 	unsigned long val;
 	int ret = -ENOENT;
 
@@ -470,11 +473,12 @@ static int susfs_resolve_sus_path_app_uid(const char *app_name, uid_t *uid) {
 		return ret;
 	}
 
-	size = i_size_read(file_inode(fp));
-	if (size <= 0 || size > (4 * 1024 * 1024)) {
+	file_size = i_size_read(file_inode(fp));
+	if (file_size <= 0 || file_size > (4 * 1024 * 1024)) {
 		filp_close(fp, NULL);
 		return -EFBIG;
 	}
+	size = (size_t)file_size;
 
 	buf = vmalloc(size + 1);
 	if (!buf) {
@@ -483,9 +487,9 @@ static int susfs_resolve_sus_path_app_uid(const char *app_name, uid_t *uid) {
 	}
 	buf[size] = '\0';
 
-	ret = kernel_read(fp, buf, size, &pos);
+	bytes_read = kernel_read(fp, buf, size, &pos);
 	filp_close(fp, NULL);
-	if (ret != (int)size) {
+	if (bytes_read != (ssize_t)size) {
 		vfree(buf);
 		return -EIO;
 	}
@@ -584,6 +588,7 @@ void susfs_set_sus_path_uid_filter(void __user **user_info) {
 	struct susfs_sus_path_uid_filter_bitmap *new_bitmap = NULL;
 	struct susfs_sus_path_uid_filter_bitmap *old_bitmap = NULL;
 	char *new_app_strings = NULL;
+	char *old_app_strings = NULL;
 	struct cred *orig_cred = NULL;
 	size_t app_str_len = 0;
 	int err = 0;
@@ -633,8 +638,6 @@ void susfs_set_sus_path_uid_filter(void __user **user_info) {
 		goto out_free_new_bitmap;
 	}
 
-	if (is_uid_filter_set_before)
-		SUSFS_LOGI("renewing the sus path uid filter\n");
 	err = susfs_parse_sus_path_app_names(info->app_strings, new_bitmap->bits, true);
 
 	susfs_restore_creds(orig_cred);
@@ -644,19 +647,23 @@ void susfs_set_sus_path_uid_filter(void __user **user_info) {
 		goto out_free_new_bitmap;
 
 	mutex_lock(&susfs_mutex_lock_sus_path_uid_filter);
+	if (is_uid_filter_set_before) {
+		SUSFS_LOGI("renewing the sus path uid filter\n");
+	} else {
+		is_uid_filter_set_before = true;
+	}
 	old_bitmap = rcu_dereference_protected(sus_path_uid_filter_bitmap, lockdep_is_held(&susfs_mutex_lock_sus_path_uid_filter));
 	rcu_assign_pointer(sus_path_uid_filter_bitmap, new_bitmap);
 	new_bitmap = NULL;
-	kvfree(susfs_sus_path_app_strings);
-	susfs_sus_path_app_strings = new_app_strings;
+	old_app_strings = susfs_sus_path_app_strings;
+	WRITE_ONCE(susfs_sus_path_app_strings, new_app_strings);
 	new_app_strings = NULL;
-	if (!is_uid_filter_set_before)
-		is_uid_filter_set_before = true;
+	susfs_sus_path_uid_filter_gen++;
 	mutex_unlock(&susfs_mutex_lock_sus_path_uid_filter);
-	if (old_bitmap) {
-		synchronize_rcu();
+	if (old_app_strings)
+		kvfree(old_app_strings);
+	if (old_bitmap)
 		kfree_rcu(old_bitmap, rcu);
-	}
 
 	SUSFS_LOGI("the sus path uid filter is set\n");
 	err = 0;
@@ -682,6 +689,7 @@ static int susfs_sus_path_app_strings_worker(void *data) {
 	struct cred *orig_cred = NULL;
 	char *app_strings = NULL;
 	size_t app_str_len = 0;
+	u64 gen = 0;
 	int ret = 0;
 
 	orig_cred = susfs_switch_to_ksu_domain();
@@ -689,6 +697,7 @@ static int susfs_sus_path_app_strings_worker(void *data) {
 		goto out;
 
 	mutex_lock(&susfs_mutex_lock_sus_path_uid_filter);
+	gen = susfs_sus_path_uid_filter_gen;
 	if (susfs_sus_path_app_strings) {
 		app_str_len = strlen(susfs_sus_path_app_strings);
 		app_strings = kvmalloc(app_str_len + 1, GFP_KERNEL | __GFP_ZERO);
@@ -709,16 +718,18 @@ static int susfs_sus_path_app_strings_worker(void *data) {
 		goto out_restore_creds;
 
 	mutex_lock(&susfs_mutex_lock_sus_path_uid_filter);
-	old_bitmap = rcu_dereference_protected(sus_path_uid_filter_bitmap, lockdep_is_held(&susfs_mutex_lock_sus_path_uid_filter));
-	rcu_assign_pointer(sus_path_uid_filter_bitmap, new_bitmap);
-	new_bitmap = NULL;
-	mutex_unlock(&susfs_mutex_lock_sus_path_uid_filter);
-	if (old_bitmap) {
-		synchronize_rcu();
-		kfree_rcu(old_bitmap, rcu);
+	if (gen == susfs_sus_path_uid_filter_gen) {
+		old_bitmap = rcu_dereference_protected(sus_path_uid_filter_bitmap, lockdep_is_held(&susfs_mutex_lock_sus_path_uid_filter));
+		rcu_assign_pointer(sus_path_uid_filter_bitmap, new_bitmap);
+		new_bitmap = NULL;
 	}
+	mutex_unlock(&susfs_mutex_lock_sus_path_uid_filter);
+	if (old_bitmap)
+		kfree_rcu(old_bitmap, rcu);
 
-	SUSFS_LOGI("the uids of the sus path uid filter are resolved again\n");
+	if (!new_bitmap) {
+		SUSFS_LOGI("the uids of the sus path uid filter are resolved again\n");
+	}
 
 out_restore_creds:
 	susfs_restore_creds(orig_cred);
@@ -734,6 +745,9 @@ out:
 }
 
 void susfs_parse_sus_path_app_strings(void) {
+	if (!READ_ONCE(susfs_sus_path_app_strings))
+		return;
+
 	if (atomic_cmpxchg(&susfs_sus_path_app_strings_running, 0, 1))
 		return;
 
@@ -743,7 +757,7 @@ void susfs_parse_sus_path_app_strings(void) {
 	}
 }
 
-bool susfs_is_uid_allowed_for_sus_path(uid_t uid) {
+static bool susfs_is_uid_allowed_for_sus_path(uid_t uid) {
 	struct susfs_sus_path_uid_filter_bitmap *bitmap;
 
 	if (uid < SUSFS_UID_FILTER_MIN_UID ||

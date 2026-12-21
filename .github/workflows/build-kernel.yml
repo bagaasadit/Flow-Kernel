@@ -296,6 +296,15 @@ jobs:
               echo "::error::BakaSU no longer advertises KERNEL_SU_UAPI_VERSION 7"
               fail=1
             fi
+
+            BUILD_KSU_REF=$(sed -n 's/^KSU_REF="\${KSU_REF:-\([^}]*\)}"$/\1/p' build.sh)
+            LIVE_KSU_HEAD=$(git -C KernelSU rev-parse HEAD 2>/dev/null || true)
+            if [ -n "$BUILD_KSU_REF" ] && [ "$BUILD_KSU_REF" = "$LIVE_KSU_HEAD" ]; then
+              echo "  ok   BakaSU HEAD matches build.sh KSU_REF ($BUILD_KSU_REF)"
+            else
+              echo "::error::BakaSU HEAD ($LIVE_KSU_HEAD) disagrees with build.sh KSU_REF ($BUILD_KSU_REF)"
+              fail=1
+            fi
           else
             for sym in CONFIG_KSU CONFIG_KSU_SUSFS CONFIG_NOMOUNT; do
               if grep -qx "$sym=y" out/.config; then
@@ -546,14 +555,23 @@ jobs:
             fail=1
           fi
 
-          if sed -n '/skin_gold_trip0:/,/skin_gpu_trip0:/p' arch/arm64/boot/dts/qcom/atoll-thermal.dtsi | grep -q 'temperature = <45000>;' && \
-             sed -n '/skin_gold_trip0:/,/skin_gpu_trip0:/p' arch/arm64/boot/dts/qcom/atoll-thermal.dtsi | grep -q 'hysteresis = <1000>;' && \
-             sed -n '/skin_gpu_trip0:/,/skin_gold_trip1:/p' arch/arm64/boot/dts/qcom/atoll-thermal.dtsi | grep -q 'temperature = <46000>;' && \
-             sed -n '/skin_gpu_trip0:/,/skin_gold_trip1:/p' arch/arm64/boot/dts/qcom/atoll-thermal.dtsi | grep -q 'hysteresis = <1000>;' && \
-             sed -n '/skin_gold_trip1:/,/skin_modem_trip1_hvx:/p' arch/arm64/boot/dts/qcom/atoll-thermal.dtsi | grep -q 'temperature = <47000>;' && \
-             sed -n '/skin_gold_trip1:/,/skin_modem_trip1_hvx:/p' arch/arm64/boot/dts/qcom/atoll-thermal.dtsi | grep -q 'hysteresis = <1000>;' && \
-             sed -n '/skin_silver_trip:/,/skin_gpu_trip1:/p' arch/arm64/boot/dts/qcom/atoll-thermal.dtsi | grep -q 'temperature = <48000>;' && \
-             sed -n '/skin_silver_trip:/,/skin_gpu_trip1:/p' arch/arm64/boot/dts/qcom/atoll-thermal.dtsi | grep -q 'hysteresis = <1000>;'; then
+          if awk '
+            /skin_gold_trip0:/ { sec="g0" }
+            /skin_gpu_trip0:/ { sec="gpu0" }
+            /skin_gold_trip1:/ { sec="g1" }
+            /skin_modem_trip1_hvx:/ { sec="" }
+            /skin_silver_trip:/ { sec="sil" }
+            /skin_gpu_trip1:/ { sec="" }
+            sec=="g0"   && /temperature = <45000>;/ { g0t=1 }
+            sec=="g0"   && /hysteresis = <1000>;/   { g0h=1 }
+            sec=="gpu0" && /temperature = <46000>;/ { gpu0t=1 }
+            sec=="gpu0" && /hysteresis = <1000>;/   { gpu0h=1 }
+            sec=="g1"   && /temperature = <47000>;/ { g1t=1 }
+            sec=="g1"   && /hysteresis = <1000>;/   { g1h=1 }
+            sec=="sil"  && /temperature = <48000>;/ { st=1 }
+            sec=="sil"  && /hysteresis = <1000>;/   { sh=1 }
+            END { exit !(g0t && g0h && gpu0t && gpu0h && g1t && g1h && st && sh) }
+          ' arch/arm64/boot/dts/qcom/atoll-thermal.dtsi; then
             echo "  ok   atoll-thermal.dtsi quiet-therm-step trips verified (Gold 45/47C, GPU 46C, Silver 48C @ 1000 mC)"
           else
             echo "::error::arch/arm64/boot/dts/qcom/atoll-thermal.dtsi missing quiet-therm-step deadband/Silver calibration"
@@ -670,6 +688,7 @@ jobs:
             fi
             if [ "$FLOW_FLAVOR" = "BakaSU" ]; then
               for str in susfs_init susfs_open_redirect susfs_add_sus_path \
+                         susfs_set_sus_path_uid_filter \
                          susfs_spoof_uname ksu_handle_execveat "NoMount: Loaded successfully"; do
                 if grep -qa -- "$str" "$img"; then
                   echo "  ok   image contains '$str'"
