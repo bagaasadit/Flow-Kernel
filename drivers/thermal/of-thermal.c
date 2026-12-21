@@ -1198,8 +1198,33 @@ static int thermal_of_get_trip_type(struct device_node *np,
 	return -ENODEV;
 }
 
+static void flow_thermal_calibrate_trip(const struct device_node *tz_np,
+					const struct device_node *trip_np,
+					struct thermal_trip *trip)
+{
+	if (!tz_np || !tz_np->name || !trip_np || !trip_np->name)
+		return;
+	if (strcmp(tz_np->name, "quiet-therm-step") != 0)
+		return;
+	if (trip->type != THERMAL_TRIP_PASSIVE)
+		return;
+
+	if (!strcmp(trip_np->name, "gold-trip0") ||
+	    !strcmp(trip_np->name, "gpu-trip0") ||
+	    !strcmp(trip_np->name, "gold-trip1")) {
+		if (trip->hysteresis > 1000 && trip->hysteresis <= 2000)
+			trip->hysteresis = 1000;
+	} else if (!strcmp(trip_np->name, "silver-trip")) {
+		if (trip->temperature == 47000)
+			trip->temperature = 48000;
+		if (trip->hysteresis > 1000 && trip->hysteresis <= 2000)
+			trip->hysteresis = 1000;
+	}
+}
+
 /**
  * thermal_of_populate_trip - parse and fill one trip point data
+ * @tz_np: DT node of the owning thermal zone
  * @np: DT node containing a trip point node
  * @trip: trip point data structure to be filled up
  *
@@ -1208,7 +1233,8 @@ static int thermal_of_get_trip_type(struct device_node *np,
  *
  * Return: 0 on success, proper error code otherwise
  */
-static int thermal_of_populate_trip(struct device_node *np,
+static int thermal_of_populate_trip(const struct device_node *tz_np,
+				    struct device_node *np,
 				    struct thermal_trip *trip)
 {
 	int prop;
@@ -1233,6 +1259,8 @@ static int thermal_of_populate_trip(struct device_node *np,
 		pr_err("wrong trip type property\n");
 		return ret;
 	}
+
+	flow_thermal_calibrate_trip(tz_np, np, trip);
 
 	/* Required for cooling map matching */
 	trip->np = np;
@@ -1325,7 +1353,7 @@ __init *thermal_of_build_thermal_zone(struct device_node *np)
 
 	i = 0;
 	for_each_child_of_node(child, gchild) {
-		ret = thermal_of_populate_trip(gchild, &tz->trips[i++]);
+		ret = thermal_of_populate_trip(np, gchild, &tz->trips[i++]);
 		if (ret)
 			goto free_trips;
 	}

@@ -169,7 +169,7 @@ rm -rf AnyKernel
 # not do: --filter=blob:none keeps the full commit history without the blobs.
 # ---------------------------------------------------------------------------
 KSU_REPO="${KSU_REPO:-https://github.com/Baka-SU/BakaSU}"
-KSU_REF="${KSU_REF:-548d1dda060ca198823d8808804d01f5209ef4a9}"
+KSU_REF="${KSU_REF:-e5445ab1c8b64746736bcd84e1ffa5ec4454faa4}"
 if [ ! -e KernelSU/.git ]; then
     rm -rf KernelSU
     git clone --filter=blob:none "$KSU_REPO" KernelSU || { echo " Failed to clone $KSU_REPO"; exit 1; }
@@ -239,20 +239,12 @@ else
 echo " Failed To Compile Kernel (missing Image.gz / Image)"
 exit 1
 fi
-if [ ! -f out/arch/arm64/boot/dtbo.img ]; then
+if [ "${PACK_DTBO:-0}" = "1" ] && [ ! -f out/arch/arm64/boot/dtbo.img ]; then
 echo " Failed To Compile dtbo.img"
 exit 1
 fi
-if [ -f out/arch/arm64/boot/dts/qcom/cust-atoll-ab.dtb ]; then
-dtb_src=out/arch/arm64/boot/dts/qcom/cust-atoll-ab.dtb
-elif [ -f out/arch/arm64/boot/dtb.img ]; then
-dtb_src=out/arch/arm64/boot/dtb.img
-else
-echo " Failed To Compile DTB (missing cust-atoll-ab.dtb / dtb.img)"
-exit 1
-fi
 
-echo -e " Kernel Compile Successful ($FLOW_FLAVOR -> $kdest)"
+echo -e " Kernel Compile Successful ($FLOW_FLAVOR -> $kdest, Zero-DTB)"
 LOCALVER=$(sed -n 's/^CONFIG_LOCALVERSION=//p' arch/arm64/configs/vendor/xiaomi/miatoll_defconfig | tr -d '"')
 FLOW_ID="${LOCALVER#-Flow-}"
 if [ "$FLOW_ID" = "$LOCALVER" ] || [ -z "$FLOW_ID" ]; then
@@ -274,7 +266,6 @@ ROOT_DESC="BakaSU + SUSFS"
 fi
 sed -i -E "s|(Root[[:space:]]*:[[:space:]]*)[^\"]+(\"?;?)|\1${ROOT_DESC}\2|" AnyKernel/anykernel.sh
 cp "$kimage" "AnyKernel/${kdest}"
-cp "$dtb_src" AnyKernel/dtb
 if [ "${PACK_DTBO:-0}" = "1" ]; then
 cp out/arch/arm64/boot/dtbo.img AnyKernel/dtbo.img
 fi

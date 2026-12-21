@@ -1973,12 +1973,14 @@ static void haptics_set_gain_work_routine(struct work_struct *work)
 	mutex_unlock(&pDRV2624->lock);
 }
 
-/* NOTE: gain range: 0 ~ 0xffff */
+/* NOTE: QTI Vibrator HAL maps 100% amplitude onto 0x7fff; rescale to 0..0xffff */
 static void drv2624_haptics_set_gain(struct input_dev *dev, u16 gain)
 {
 	struct drv2624_data *pDRV2624 = input_get_drvdata(dev);
+	u32 clamped = min_t(u32, gain, 0x7fffU);
+	u16 scaled = DIV_ROUND_CLOSEST(clamped * 0xffffU, 0x7fffU);
 
-	WRITE_ONCE(pDRV2624->ff_gain, gain);
+	WRITE_ONCE(pDRV2624->ff_gain, scaled);
 	drv2624_queue_work(pDRV2624, &pDRV2624->haptics_set_gain_work);
 }
 

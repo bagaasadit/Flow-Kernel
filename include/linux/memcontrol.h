@@ -461,10 +461,6 @@ static inline short mem_cgroup_reclaim_adj(struct mem_cgroup *memcg)
 		return OOM_SCORE_ADJ_MIN;
 	if (!mem_cgroup_online(memcg))
 		return OOM_SCORE_ADJ_MAX;
-	if ((memcg->css.cgroup &&
-	     READ_ONCE(memcg->css.cgroup->subtree_control)) ||
-	    css_has_online_children(&memcg->css))
-		return OOM_SCORE_ADJ_MIN;
 	return READ_ONCE(memcg->reclaim_oom_adj);
 }
 #else

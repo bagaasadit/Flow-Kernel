@@ -82,20 +82,14 @@ if [ "$FLOW_FLAVOR" = "BakaSU" ] && [ -f "$SPLITIMG/ramdisk.cpio" ]; then
 	fi;
 fi;
 
-# Handle boot header v0/v1 ROMs using appended kernel_dtb
-if [ ! -f "$SPLITIMG/dtb" ] && [ -f "$SPLITIMG/kernel_dtb" ] && [ -f "$AKHOME/dtb" ]; then
-	cp -f "$AKHOME/dtb" "$SPLITIMG/kernel_dtb" || abort "kernel_dtb update failed";
-	ui_print "  • Updating appended kernel_dtb . OK";
-fi;
-
 flash_boot || abort "flash_boot failed";
-ui_print "  • Flashing kernel & dtb ........ OK";
+ui_print "  • Flashing kernel (Image.gz) ... OK";
 
 if [ -f "$AKHOME/dtbo.img" ]; then
 	flash_generic dtbo || abort "flash_dtbo failed";
 	ui_print "  • Flashing dtbo ................ OK";
 else
-	ui_print "  • Preserving ROM dtbo .......... OK";
+	ui_print "  • Preserving ROM dtb & dtbo .... OK";
 fi;
 
 ui_print " ";

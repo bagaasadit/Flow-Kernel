@@ -797,6 +797,7 @@ static int adreno_of_parse_pwrlevels(struct adreno_device *adreno_dev,
 	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
 	struct kgsl_pwrctrl *pwr = &device->pwrctrl;
 	struct device_node *child;
+	u32 num_bus_cases = 0;
 	int ret;
 
 	/* ADD the GPU OPP table if we define it */
@@ -809,6 +810,9 @@ static int adreno_of_parse_pwrlevels(struct adreno_device *adreno_dev,
 			return ret;
 		}
 	}
+
+	of_property_read_u32(device->pdev->dev.of_node,
+		"qcom,msm-bus,num-cases", &num_bus_cases);
 
 	pwr->num_pwrlevels = 0;
 
@@ -845,6 +849,14 @@ static int adreno_of_parse_pwrlevels(struct adreno_device *adreno_dev,
 		if (of_property_read_u32(child, "qcom,bus-max",
 			&level->bus_max))
 			level->bus_max = level->bus_freq;
+
+		/*
+		 * Preserve on-demand DDR 2133 MHz (bus index 12) headroom for
+		 * high GPU frequencies (>= 650 MHz) when using stock ROM DTBs.
+		 */
+		if (num_bus_cases > 12 && level->gpu_freq >= 650000000 &&
+		    level->bus_max < 12)
+			level->bus_max = 12;
 	}
 
 	return 0;
