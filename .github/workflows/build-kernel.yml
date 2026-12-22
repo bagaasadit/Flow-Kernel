@@ -488,10 +488,23 @@ jobs:
             fail=1
           fi
 
-          if awk '/^static void drv2624_haptics_set_gain\(/{in_fn=1} in_fn && /^\}/{in_fn=0} in_fn && index($0,"min_t(u32, gain, 0x7fffU)"){c=1} in_fn && index($0,"DIV_ROUND_CLOSEST(clamped * 0xffffU, 0x7fffU)"){s=1} END{exit !(c && s)}' drivers/misc/drv2624_haptic/drv2624.c; then
-            echo "  ok   drv2624.c rescales QTI 0x7fff gain onto 0..0xffff"
+          if awk '
+            /^static u16 drv2624_scale_gain\(/ {in_scale=1}
+            in_scale && /^\}/ {in_scale=0}
+            in_scale && index($0, "min_t(u32, val, 0x7fffU)") {c=1}
+            in_scale && index($0, "DIV_ROUND_CLOSEST(clamped * 0xffffU, 0x7fffU)") {s=1}
+            /^static void drv2624_haptics_set_gain\(/ {in_gain=1}
+            in_gain && /^\}/ {in_gain=0}
+            in_gain && index($0, "drv2624_scale_gain(gain)") {g=1}
+            /^static void haptics_playback_work_routine\(/ {in_play=1}
+            in_play && /^\}/ {in_play=0}
+            in_play && index($0, "drv2624_scale_gain(") {r=1}
+            /^[[:space:]]*#[[:space:]]*define[[:space:]]+DEBUG([[:space:]]|$)/ {dbg=1}
+            END {exit !(c && s && g && r && !dbg)}
+          ' drivers/misc/drv2624_haptic/drv2624.c; then
+            echo "  ok   drv2624.c rescales QTI 0x7fff gain/magnitude onto 0..0xffff (no DEBUG spam)"
           else
-            echo "::error::drivers/misc/drv2624_haptic/drv2624.c missing 0x7fff->0xffff gain rescaling"
+            echo "::error::drivers/misc/drv2624_haptic/drv2624.c missing 0x7fff->0xffff gain/magnitude rescaling or DEBUG enabled"
             fail=1
           fi
 
