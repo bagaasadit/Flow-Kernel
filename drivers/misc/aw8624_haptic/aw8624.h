@@ -57,6 +57,8 @@
 #define AW8624_VBAT_MAX                     4500
 #define AW8624_VBAT_CACHE_MS                60000
 #define AW8624_VBAT_REFRESH_DELAY_MS        1000
+/* Keep RAM_MODE warm during typing bursts, then drop to STANDBY before VBAT. */
+#define AW8624_IDLE_STANDBY_DELAY_MS        500
 /* VBAT conversion settles in a few milliseconds; poll it with a delay. */
 #define AW8624_VBAT_POLL_TRIES              100
 #define ENABLE_PIN_CONTROL
@@ -180,6 +182,23 @@ struct fileops {
 };
 
 #define AW8624_MAX_RAM_WAVES		16
+
+#define AW8624_RAM_CACHE_SEQ0		(1U << 0)
+#define AW8624_RAM_CACHE_SEQ1		(1U << 1)
+#define AW8624_RAM_CACHE_SEQ2		(1U << 2)
+#define AW8624_RAM_CACHE_SEQ3		(1U << 3)
+#define AW8624_RAM_CACHE_LOOP0		(1U << 4)
+#define AW8624_RAM_CACHE_LOOP1		(1U << 5)
+#define AW8624_RAM_CACHE_GAIN		(1U << 6)
+#define AW8624_RAM_CACHE_SYSCTRL	(1U << 7)
+
+struct aw8624_ram_cache {
+	u8 wavseq[4];
+	u8 wavloop[2];
+	u8 datdbg;
+	u8 sysctrl;
+	u8 valid;
+};
 
 struct ram {
 	unsigned int len;
@@ -334,6 +353,7 @@ struct aw8624 {
 	struct work_struct recover_work;
 	struct delayed_work ram_work;
 	struct delayed_work stop_work;
+	struct delayed_work idle_standby_work;
 	struct delayed_work vbat_work;
 
 	struct fileops fileops;
@@ -381,6 +401,11 @@ struct aw8624 {
 	u32 play_generation;
 	/* Last generation started by vibrator_work (protected by aw8624->lock). */
 	u32 last_play_gen;
+	/* RAM playback register cache and warm-standby state (protected by lock). */
+	struct aw8624_ram_cache ram_cache;
+	/* Lock-free fault-IRQ cache invalidation flag consumed under lock. */
+	atomic_t ram_cache_stale;
+	bool ram_warm_idle;
 	bool lra_trim_dirty;
 	ktime_t play_requested_at;
 	bool suspended;

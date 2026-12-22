@@ -20,7 +20,7 @@ MOCKS = [(Path(__file__).with_name("mock.c"), source),
          (Path(__file__).with_name("drv2624.c"), drv_source)]
 header = (ROOT / "drivers/misc/aw8624_haptic/aw8624.h").read_text()
 def extract_define(header_source, name):
-    match = re.search(r"(?m)^#define\s+" + re.escape(name) + r"\s+\S+$", header_source)
+    match = re.search(r"(?m)^#define\s+" + re.escape(name) + r"\s+[^\n]+$", header_source)
     if not match:
         raise RuntimeError("cannot find " + name)
     return match.group(0)
@@ -34,7 +34,25 @@ header_defines = "\n".join(extract_define(header, name) for name in [
     "AW8624_STOP_MAX_POLLS",
     "AW8624_VBAT_CACHE_MS",
     "AW8624_VBAT_REFRESH_DELAY_MS",
+    "AW8624_IDLE_STANDBY_DELAY_MS",
+    "AW8624_RAM_CACHE_SEQ0",
+    "AW8624_RAM_CACHE_SEQ1",
+    "AW8624_RAM_CACHE_SEQ2",
+    "AW8624_RAM_CACHE_SEQ3",
+    "AW8624_RAM_CACHE_LOOP0",
+    "AW8624_RAM_CACHE_LOOP1",
+    "AW8624_RAM_CACHE_GAIN",
+    "AW8624_RAM_CACHE_SYSCTRL",
 ])
+gain_defines = "\n".join(extract_define(source, name) for name in [
+    "AW8624_GAIN_FULL",
+    "AW8624_GAIN_LIGHT",
+    "AW8624_GAIN_MEDIUM",
+    "AW8624_GAIN_STRONG",
+])
+ram_cache_struct = re.search(r"struct aw8624_ram_cache \{.*?\n\};", header, re.S)
+if not ram_cache_struct:
+    raise RuntimeError("cannot find struct aw8624_ram_cache")
 
 def extract(driver_source, name):
     pattern = r"(?m)^static [^\n]*\b" + re.escape(name) + r"\s*\([^;]*?\)\s*\{"
@@ -68,6 +86,8 @@ with tempfile.TemporaryDirectory(prefix="aw8624-test-") as temp:
         mock = mock.replace("/* EXTRACT_RTP_TABLE */", table.group(0))
         mock = mock.replace("/* EXTRACT_PLAYBACK_DEFAULT */", default_duration)
         mock = mock.replace("/* EXTRACT_HEADER_DEFINES */", header_defines)
+        mock = mock.replace("/* EXTRACT_GAIN_DEFINES */", gain_defines)
+        mock = mock.replace("/* EXTRACT_RAM_CACHE_STRUCT */", ram_cache_struct.group(0))
         cfile, exe = Path(temp) / template.name, Path(temp) / template.stem
         cfile.write_text(mock)
         subprocess.run([os.environ.get("CC", "cc"), *flags, str(cfile), "-o", str(exe)], check=True)

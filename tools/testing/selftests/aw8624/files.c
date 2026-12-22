@@ -13,10 +13,15 @@
 #include <sys/types.h>
 #include <time.h>
 
+typedef uint8_t u8;
 typedef uint64_t u64;
+typedef int atomic_t;
+#define atomic_set(a, v) (*(a) = (v))
 #define __user
 #define GFP_KERNEL 0
 #define THIS_MODULE NULL
+#define AW8624_HAPTIC_STANDBY_MODE 0
+#define AW8624_HAPTIC_RAM_MODE 1
 #define AW8624_HAPTIC_IOCTL_MAGIC 'h'
 #define AW8624_HAPTIC_CMD_READ_REG 0
 #define AW8624_HAPTIC_CMD_WRITE_REG 1
@@ -37,14 +42,39 @@ struct file {
 struct aw8624_file_context {
 	u64 generation;
 };
+/* EXTRACT_RAM_CACHE_STRUCT */
 struct aw8624 {
 	pthread_mutex_t lock;
 	u64 bind_generation;
 	void *dev;
+	int idle_standby_work;
+	int play_mode;
+	struct aw8624_ram_cache ram_cache;
+	atomic_t ram_cache_stale;
+	bool ram_warm_idle;
 	struct {
 		unsigned char cmd, reg;
 	} fileops;
 };
+static int standby_calls, write_calls, standby_before_first_write;
+static int aw8624_haptic_play_mode(struct aw8624 *a, unsigned char play_mode)
+{
+	if (play_mode == AW8624_HAPTIC_STANDBY_MODE) {
+		standby_calls++;
+		if (write_calls == 0)
+			standby_before_first_write++;
+		a->ram_warm_idle = false;
+		a->play_mode = AW8624_HAPTIC_STANDBY_MODE;
+	}
+	return 0;
+}
+static bool cancel_delayed_work(int *w)
+{
+	bool was = *w > 0;
+
+	*w = 0;
+	return was;
+}
 static pthread_mutex_t aw8624_file_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct aw8624 *g_aw8624;
 static int module_refs, fail_user_copy, i2c_error;
@@ -111,9 +141,11 @@ static int aw8624_i2c_write(struct aw8624 *a, unsigned char reg, unsigned char v
 	(void)a;
 	(void)reg;
 	(void)val;
+	write_calls++;
 	return i2c_error ? -EIO : 0;
 }
 
+/* EXTRACT aw8624_ram_cache_invalidate */
 /* EXTRACT aw8624_file_open */
 /* EXTRACT aw8624_file_get */
 /* EXTRACT aw8624_file_release */
@@ -163,19 +195,41 @@ int main(void)
 	assert(aw8624_file_unlocked_ioctl(&old, _IO('h', 1), 0) == 0);
 	char readcmd[] = {0, 4}, writecmd[] = {1, 4, 7, 8}, data[2] = {0};
 
+	a->ram_cache.valid = 0xff;
+	a->ram_cache_stale = 1;
+	a->play_mode = AW8624_HAPTIC_RAM_MODE;
+	a->ram_warm_idle = true;
+	a->idle_standby_work = 1;
+	standby_calls = write_calls = standby_before_first_write = 0;
 	assert(aw8624_file_write(&old, readcmd, 2, NULL) == 2);
+	assert(a->ram_cache.valid == 0xff && a->ram_cache_stale == 1 &&
+	       a->ram_warm_idle && a->idle_standby_work == 1 && standby_calls == 0);
 	assert(aw8624_file_read(&old, data, 2, NULL) == 2 && data[0] == 4 && data[1] == 5);
 	fail_user_copy = 1;
 	assert(aw8624_file_read(&old, data, 2, NULL) == -EFAULT);
 	fail_user_copy = 0;
 	assert(aw8624_file_write(&old, writecmd, 4, NULL) == 4);
+	assert(a->ram_cache.valid == 0 && a->ram_cache_stale == 0 &&
+	       !a->ram_warm_idle && a->idle_standby_work == 0 &&
+	       a->play_mode == AW8624_HAPTIC_STANDBY_MODE &&
+	       standby_calls == 1 && standby_before_first_write == 1 && write_calls == 2);
 	assert(aw8624_file_write(&old, readcmd, 0, NULL) == -EINVAL);
 	assert(aw8624_file_write(&old, readcmd, 65537, NULL) == -EINVAL);
 	fail_user_copy = 1;
 	assert(aw8624_file_write(&old, readcmd, 2, NULL) == -EFAULT);
 	fail_user_copy = 0;
+	a->ram_cache.valid = 0xff;
+	a->ram_cache_stale = 1;
+	a->play_mode = AW8624_HAPTIC_RAM_MODE;
+	a->ram_warm_idle = true;
+	a->idle_standby_work = 1;
+	standby_calls = write_calls = standby_before_first_write = 0;
 	i2c_error = 1;
 	assert(aw8624_file_write(&old, writecmd, 4, NULL) == -EIO);
+	assert(a->ram_cache.valid == 0 && a->ram_cache_stale == 0 &&
+	       !a->ram_warm_idle && a->idle_standby_work == 0 &&
+	       a->play_mode == AW8624_HAPTIC_STANDBY_MODE &&
+	       standby_calls == 1 && standby_before_first_write == 1);
 	i2c_error = 0;
 	assert(aw8624_file_write(&old, readcmd, 2, NULL) == 2);
 	pthread_t read_thread, unbind_thread;

@@ -15,6 +15,8 @@
 typedef uint8_t u8;
 typedef uint16_t u16;
 typedef uint32_t u32;
+typedef int atomic_t;
+#define atomic_set(a, v) (*(a) = (v))
 #define AW8624_MAX_RAM_WAVES 16
 /* EXTRACT_HEADER_DEFINES */
 #define DIV_ROUND_UP(n, d) (((n) + (d) - 1) / (d))
@@ -75,6 +77,7 @@ struct aw8624_container {
 	int len;
 	u8 data[];
 };
+/* EXTRACT_RAM_CACHE_STRUCT */
 struct aw8624 {
 	pthread_mutex_t lock, rtp_lock, firmware_lock;
 	struct wait_queue firmware_wait;
@@ -82,6 +85,8 @@ struct aw8624 {
 		unsigned int baseaddr_shift, ram_shift, base_addr, len;
 		unsigned short check_sum;
 	} ram;
+	struct aw8624_ram_cache ram_cache;
+	atomic_t ram_cache_stale;
 	unsigned int firmware_pending, rtp_file_num;
 	int ram_work, play_mode, ram_init, rtp_init;
 	u16 ram_wave_valid_mask;
@@ -186,6 +191,7 @@ static int aw8624_i2c_write(struct aw8624 *a, int r, int v)
 /* EXTRACT aw8624_rtp_loaded */
 /* EXTRACT aw8624_rtp_update */
 /* EXTRACT aw8624_ram_wave_mask */
+/* EXTRACT aw8624_ram_cache_invalidate */
 /* EXTRACT aw8624_container_update */
 /* EXTRACT aw8624_ram_loaded */
 /* EXTRACT aw8624_ram_update */
@@ -369,7 +375,10 @@ static void test_ram_wave_mask(void)
 	sram[0x36] = 0x30;
 	sram[0x3b] = 0x46;
 	sram[0x3d] = 0x20;
+	a.ram_cache.valid = 0xff;
+	a.ram_cache_stale = 1;
 	assert(aw8624_container_update(&a, c));
+	assert(a.ram_cache.valid == 0 && a.ram_cache_stale == 0);
 	assert(a.ram_wave_valid_mask ==
 	       ((1u << 0) | (1u << 3) | (1u << 5) | (1u << 6) | (1u << 9) |
 		(1u << 10)));

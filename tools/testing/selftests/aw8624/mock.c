@@ -56,14 +56,34 @@ static int event_lock_depth;
 		event_lock_depth--;                                                                \
 		assert(pthread_mutex_unlock(l) == 0);                                              \
 	} while (0)
-#define mutex_lock(l) assert(pthread_mutex_lock(l) == 0)
-#define mutex_unlock(l) assert(pthread_mutex_unlock(l) == 0)
+#define mutex_lock(l)                                                                              \
+	do {                                                                                       \
+		assert(pthread_mutex_lock(l) == 0);                                                \
+		if ((l) == &a.lock)                                                                \
+			aw8624_lock_depth++;                                                       \
+	} while (0)
+#define mutex_unlock(l)                                                                            \
+	do {                                                                                       \
+		if ((l) == &a.lock)                                                                \
+			aw8624_lock_depth--;                                                       \
+		assert(pthread_mutex_unlock(l) == 0);                                              \
+	} while (0)
 #define atomic_read(a) (*(a))
 #define atomic_set(a, v) (*(a) = (v))
 #define atomic_inc_return(a) (++*(a))
+#define atomic_xchg(a, v)                                                                          \
+	({                                                                                         \
+		int __old = *(a);                                                                  \
+		*(a) = (v);                                                                        \
+		__old;                                                                             \
+	})
 #define wait_event_interruptible(q, condition) (mock_wait(q, !!(condition)))
+#define wait_event_timeout(q, condition, timeout) ((void)(q), (void)(timeout), (condition) ? 1 : 0)
 #define wake_up_interruptible(q) ((void)(q))
 #define VIB_FUNC_ENTER()                                                                           \
+	do {                                                                                       \
+	} while (0)
+#define VIB_FUNC_EXIT()                                                                            \
 	do {                                                                                       \
 	} while (0)
 #define VIB_DEBUG(...)                                                                             \
@@ -75,11 +95,14 @@ static int event_lock_depth;
 #define pr_err(...)                                                                                \
 	do {                                                                                       \
 	} while (0)
+#define dev_err(...)                                                                               \
+	do {                                                                                       \
+	} while (0)
+#define dev_warn(...)                                                                              \
+	do {                                                                                       \
+	} while (0)
 #define MSEC_PER_SEC 1000
-#define AW8624_GAIN_FULL 0x80
-#define AW8624_GAIN_LIGHT 0x44
-#define AW8624_GAIN_MEDIUM 0x6C
-#define AW8624_GAIN_STRONG 0x74
+/* EXTRACT_GAIN_DEFINES */
 #define AW8624_VBAT_REFER 4200
 #define AW8624_VBAT_MIN 3000
 #define AW8624_VBAT_MAX 4500
@@ -92,12 +115,19 @@ static int event_lock_depth;
 #define AW8624_STRONG_MAGNITUDE 0x7fff
 #define AW8624_RECOVER_INTERVAL_MS 5000
 #define AW8624_RECOVER_MAX_BACKOFF_SHIFT 6
+#define AW8624_RECOVER_FIRMWARE_TIMEOUT_MS 2000
 #define AW8624_BIT_SYSINT_OVI (1 << 6)
 #define AW8624_BIT_SYSINT_UVLI (1 << 5)
+#define AW8624_BIT_SYSINT_FF_AEI (1 << 4)
+#define AW8624_BIT_SYSINT_FF_AFI (1 << 3)
 #define AW8624_BIT_SYSINT_OCDI (1 << 2)
 #define AW8624_BIT_SYSINT_OTI (1 << 1)
+#define AW8624_BIT_SYSINT_DONEI (1 << 0)
 #define AW8624_MAX_RAM_WAVES 16
+#define AW8624_SEQUENCER_SIZE 8
 #define AW8624_BIT_WAVSEQ2_WAIT (1 << 7)
+#define IRQ_HANDLED 1
+typedef int irqreturn_t;
 #define msecs_to_jiffies(ms) ((unsigned long)(ms))
 #define time_before(a, b) ((long)((a) - (b)) < 0)
 #define time_after_eq(a, b) ((long)((a) - (b)) >= 0)
@@ -109,13 +139,49 @@ static int event_lock_depth;
 #define AW8624_HAPTIC_STANDBY_MODE 0
 #define AW8624_HAPTIC_RAM_MODE 1
 #define AW8624_HAPTIC_RTP_MODE 2
+#define AW8624_HAPTIC_TRIG_MODE 3
 #define AW8624_HAPTIC_CONT_MODE 4
 #define AW8624_HAPTIC_RAM_LOOP_MODE 5
 #define AW8624_HAPTIC_ACTIVATE_RAM_MODE 0
 #define AW8624_HAPTIC_ACTIVATE_CONT_MODE 1
 #define AW8624_HAPTIC_ACTIVATE_RTP_MODE 2
 #define AW8624_HAPTIC_ACTIVATE_RAM_LOOP_MODE 3
-#define AW8624_REG_GLB_STATE 0x01
+#define AW8624_HAPTIC_CMD_ENABLE 1
+#define AW8624_HAPTIC_PLAY_ENABLE 1
+#define AW8624_HAPTIC_PLAY_STOP 2
+#define AW8624_HAPTIC_PLAY_GAIN 8
+#define AW8624_REG_ID 0x00
+#define AW8624_REG_SYSST 0x01
+#define AW8624_REG_SYSINT 0x02
+#define AW8624_REG_SYSINTM 0x03
+#define AW8624_REG_SYSCTRL 0x04
+#define AW8624_REG_GO 0x05
+#define AW8624_REG_RTP_DATA 0x06
+#define AW8624_REG_WAVSEQ1 0x07
+#define AW8624_REG_WAVSEQ2 0x08
+#define AW8624_REG_WAVSEQ3 0x09
+#define AW8624_REG_WAVSEQ4 0x0a
+#define AW8624_REG_WAVLOOP1 0x0f
+#define AW8624_REG_WAVLOOP2 0x10
+#define AW8624_REG_DBGSTAT 0x30
+#define AW8624_REG_DATDBG 0x3b
+#define AW8624_REG_GLB_STATE 0x47
+#define AW8624_BIT_SYSINTM_UVLO_MASK (~(1 << 5))
+#define AW8624_BIT_SYSINTM_UVLO_OFF (1 << 5)
+#define AW8624_BIT_SYSINTM_UVLO_EN (0 << 5)
+#define AW8624_BIT_SYSCTRL_PLAY_MODE_MASK (~(3 << 2))
+#define AW8624_BIT_SYSCTRL_PLAY_MODE_CONT (2 << 2)
+#define AW8624_BIT_SYSCTRL_PLAY_MODE_RTP (1 << 2)
+#define AW8624_BIT_SYSCTRL_PLAY_MODE_RAM (0 << 2)
+#define AW8624_BIT_SYSCTRL_WORK_MODE_MASK (~(1 << 0))
+#define AW8624_BIT_SYSCTRL_STANDBY (1 << 0)
+#define AW8624_BIT_SYSCTRL_ACTIVE (0 << 0)
+#define AW8624_BIT_GO_MASK (~(1 << 0))
+#define AW8624_BIT_GO_ENABLE (1 << 0)
+#define AW8624_BIT_GO_DISABLE (0 << 0)
+#define AW8624_BIT_WAVLOOP_SEQN_MASK (~(15 << 4))
+#define AW8624_BIT_WAVLOOP_SEQNP1_MASK (~(15 << 0))
+#define AW8624_BIT_WAVLOOP_INIFINITELY (15 << 0)
 #define CUSTOM_DATA_LEN 3
 #define OSC_CALI 1
 #define F0_CALI 0
@@ -164,6 +230,14 @@ struct firmware {
 	size_t size;
 	const u8 *data;
 };
+struct haptic_ctr {
+	unsigned char cmd;
+	unsigned char play;
+	unsigned char wavseq;
+	unsigned char loop;
+	unsigned char gain;
+};
+/* EXTRACT_RAM_CACHE_STRUCT */
 struct aw8624 {
 	pthread_mutex_t lock, rtp_lock;
 	struct input_dev *input_dev;
@@ -180,14 +254,28 @@ struct aw8624 {
 		int base_addr;
 	} ram;
 	struct hrtimer timer, stop_timer, hap_disable_timer;
-	struct { struct hrtimer timer; struct work_struct work; } haptic_audio;
+	struct {
+		pthread_mutex_t lock;
+		struct hrtimer timer;
+		struct work_struct work;
+		unsigned char cnt;
+		struct haptic_ctr data[256];
+		struct haptic_ctr ctr;
+	} haptic_audio;
 	struct work_struct vibrator_work, rtp_work, gain_work, recover_work;
-	struct delayed_work vbat_work;
+	struct delayed_work idle_standby_work, vbat_work;
 	void *work_queue, *dev;
 	int effects_count, osc_cali_run, effect_type, effect_id, duration, test_val;
-	int activate_mode, state, play_mode, ulevel;
+	int activate_mode, state, play_mode, ulevel, gain, index;
+	int irq_gpio;
+	bool irq_requested;
+	unsigned char seq[AW8624_SEQUENCER_SIZE];
+	unsigned char loop[AW8624_SEQUENCER_SIZE];
 	unsigned int rtp_file_num, rtp_cnt;
 	u32 play_generation, last_play_gen;
+	struct aw8624_ram_cache ram_cache;
+	atomic_t ram_cache_stale;
+	bool ram_warm_idle;
 	bool lra_trim_dirty;
 	ktime_t play_requested_at;
 	u16 ff_gain;
@@ -201,11 +289,23 @@ struct aw8624 {
 	unsigned long recover_after;
 	atomic_t recover_attempts;
 	atomic_t exit_in_rtp_loop, is_in_irq, recovering;
-	int wait_q, stop_wait_q;
+	int wait_q, stop_wait_q, firmware_wait;
 };
 #define AW8624_RTP_NAME_MAX 64
 /* EXTRACT_RTP_TABLE */
 static struct aw8624_container *aw8624_rtp;
+static struct aw8624_container *aw8624_ram_fw;
+struct i2c_event {
+	bool is_write;
+	u8 reg;
+	u8 val;
+};
+static u8 mock_regs[256];
+static unsigned int reg_read_count[256], reg_write_count[256];
+static unsigned int i2c_read_total, i2c_write_total;
+static struct i2c_event i2c_log[256];
+static unsigned int i2c_log_len;
+static int i2c_fail_write_reg, i2c_fail_read_reg, i2c_fail_err;
 static int mock_copy_from_error, mock_copy_to_error, mock_wait_error;
 static int slept_us, start_count, stop_count, wavseq, written_gain;
 static int wavseq_slots[4], wavloop_slots[3];
@@ -214,10 +314,15 @@ static unsigned int stop_fast_sleeps, stop_slow_sleeps;
 static int stop_read_error;
 static int upload_lra_calls, upload_lra_last_mode, upload_lra_error;
 static int get_vbat_calls, get_vbat_error, vbat_work_mod_calls, vbat_work_canceled;
+static int idle_standby_mod_calls, idle_standby_canceled, idle_standby_canceled_sync;
 static unsigned int get_vbat_next;
-static unsigned long vbat_work_last_delay;
+static unsigned long vbat_work_last_delay, idle_standby_last_delay;
+static int recover_read_chipid_calls, recover_chip_init_calls, recover_container_calls;
+static int recover_read_chipid_err, irq_disable_calls, irq_enable_calls;
+static int aw8624_lock_depth;
 static bool timer_fires_on_cancel, rearm_timer_on_cancel_work;
-static bool play_arrives_during_stop, preempt_during_repeat_start, stop_during_repeat_start;
+static bool play_arrives_during_stop, suspend_arrives_during_stop;
+static bool preempt_during_repeat_start, stop_during_repeat_start;
 static int play_during_stop_slot, hrtimer_start_event_lock_depth;
 static int wake_active, relaxed, rtp_result, preload_streaming;
 static int fw_error, fw_delay_ms, fw_action, fail_vmalloc, fw_calls;
@@ -227,6 +332,7 @@ static struct firmware valid_fw = {.size = sizeof(fw_data), .data = fw_data};
 static ktime_t fake_clock;
 static struct aw8624 *fw_device;
 static unsigned long jiffies;
+static struct aw8624 a;
 
 enum { FW_NONE, FW_STOP, FW_REPLACE, FW_SUSPEND };
 static void *input_get_drvdata(struct input_dev *d)
@@ -299,25 +405,82 @@ static void usleep_range(s64 min, s64 max)
 }
 static void msleep(unsigned int ms)
 {
-	assert(ms == 2);
-	stop_sleeps++;
+	assert(ms == 1 || ms == 2);
+	if (ms == 2)
+		stop_sleeps++;
 }
 static void play(int slot, int value);
-static int aw8624_i2c_read(struct aw8624 *a, unsigned char reg, unsigned char *value)
+static void reset_i2c_stats(void)
 {
-	assert(reg == AW8624_REG_GLB_STATE);
+	memset(reg_read_count, 0, sizeof(reg_read_count));
+	memset(reg_write_count, 0, sizeof(reg_write_count));
+	i2c_read_total = i2c_write_total = i2c_log_len = 0;
+}
+static int aw8624_i2c_read(struct aw8624 *dev, unsigned char reg, unsigned char *value)
+{
 	assert(event_lock_depth == 0);
-	stop_reads++;
-	if (play_arrives_during_stop) {
-		play_arrives_during_stop = false;
-		play(play_during_stop_slot, 1);
+	i2c_read_total++;
+	reg_read_count[reg]++;
+	if (i2c_log_len < ARRAY_SIZE(i2c_log))
+		i2c_log[i2c_log_len++] = (struct i2c_event){false, reg, mock_regs[reg]};
+	if (reg == AW8624_REG_GLB_STATE) {
+		stop_reads++;
+		if (play_arrives_during_stop) {
+			play_arrives_during_stop = false;
+			play(play_during_stop_slot, 1);
+		}
+		if (suspend_arrives_during_stop) {
+			suspend_arrives_during_stop = false;
+			WRITE_ONCE(dev->suspended, true);
+		}
+		if (stop_read_error)
+			return stop_read_error;
+		*value = stop_reads <= stop_active_reads ? 1 : 0;
+		return 0;
 	}
-	if (stop_read_error)
-		return stop_read_error;
-	*value = stop_reads <= stop_active_reads ? 1 : 0;
-	(void)a;
+	if (i2c_fail_read_reg == (int)reg)
+		return i2c_fail_err ? i2c_fail_err : -EIO;
+	*value = mock_regs[reg];
 	return 0;
 }
+static int aw8624_i2c_write(struct aw8624 *dev, unsigned char reg, unsigned char val)
+{
+	assert(event_lock_depth == 0);
+	i2c_write_total++;
+	reg_write_count[reg]++;
+	if (i2c_log_len < ARRAY_SIZE(i2c_log))
+		i2c_log[i2c_log_len++] = (struct i2c_event){true, reg, val};
+	if (i2c_fail_write_reg == (int)reg)
+		return i2c_fail_err ? i2c_fail_err : -EIO;
+	mock_regs[reg] = val;
+	if (reg == AW8624_REG_DATDBG) {
+		written_gain = val;
+	} else if (reg >= AW8624_REG_WAVSEQ1 && reg <= AW8624_REG_WAVSEQ4) {
+		wavseq_slots[reg - AW8624_REG_WAVSEQ1] = val;
+		if (reg == AW8624_REG_WAVSEQ1)
+			wavseq = val;
+	} else if (reg == AW8624_REG_WAVLOOP1) {
+		wavloop_slots[0] = (val >> 4) & 0x0f;
+		wavloop_slots[1] = val & 0x0f;
+	} else if (reg == AW8624_REG_WAVLOOP2) {
+		wavloop_slots[2] = (val >> 4) & 0x0f;
+	} else if (reg == AW8624_REG_GO && val == AW8624_BIT_GO_ENABLE) {
+		start_count++;
+		if (dev->play_mode == AW8624_HAPTIC_RAM_LOOP_MODE) {
+			if (preempt_during_repeat_start) {
+				preempt_during_repeat_start = false;
+				dev->play_generation++;
+			}
+			if (stop_during_repeat_start) {
+				stop_during_repeat_start = false;
+				WRITE_ONCE(dev->state, 0);
+				dev->play_generation++;
+			}
+		}
+	}
+	return 0;
+}
+/* EXTRACT aw8624_i2c_write_bits */
 static int hrtimer_cancel(struct hrtimer *t)
 {
 	int was = t->active;
@@ -342,17 +505,58 @@ static bool mod_delayed_work(void *q, struct delayed_work *dw, unsigned long del
 	(void)q;
 	dw->queued++;
 	dw->delay = delay;
-	vbat_work_mod_calls++;
-	vbat_work_last_delay = delay;
+	if (dw == &a.idle_standby_work) {
+		idle_standby_mod_calls++;
+		idle_standby_last_delay = delay;
+	} else {
+		vbat_work_mod_calls++;
+		vbat_work_last_delay = delay;
+	}
 	return true;
+}
+static bool cancel_delayed_work(struct delayed_work *dw)
+{
+	bool was = dw->queued > 0;
+
+	dw->queued = 0;
+	if (dw == &a.idle_standby_work)
+		idle_standby_canceled++;
+	else
+		vbat_work_canceled++;
+	return was;
 }
 static bool cancel_delayed_work_sync(struct delayed_work *dw)
 {
 	bool was = dw->queued > 0;
 
+	/* Never synchronously flush a delayed work while holding aw8624->lock. */
+	assert(aw8624_lock_depth == 0);
 	dw->queued = 0;
-	vbat_work_canceled++;
+	if (dw == &a.idle_standby_work) {
+		idle_standby_canceled++;
+		idle_standby_canceled_sync++;
+	} else {
+		vbat_work_canceled++;
+	}
 	return was;
+}
+static bool gpio_is_valid(int gpio)
+{
+	return gpio >= 0;
+}
+static int gpio_to_irq(int gpio)
+{
+	return gpio + 100;
+}
+static void disable_irq(int irq)
+{
+	(void)irq;
+	irq_disable_calls++;
+}
+static void enable_irq(int irq)
+{
+	(void)irq;
+	irq_enable_calls++;
 }
 static int mock_wait(int q, int condition)
 {
@@ -423,115 +627,91 @@ static int request_firmware(const struct firmware **fw, const char *name, void *
 	*fw = &valid_fw;
 	return 0;
 }
-static void aw8624_haptic_set_wav_seq(struct aw8624 *a, int which, int id)
-{
-	(void)a;
-	if (!which)
-		wavseq = id;
-	if (which >= 0 && which < 4)
-		wavseq_slots[which] = id;
-}
-static void aw8624_haptic_set_wav_loop(struct aw8624 *a, int n, int v)
-{
-	(void)a;
-	if (n >= 0 && n < 3)
-		wavloop_slots[n] = v;
-}
-static int aw8624_haptic_play_mode(struct aw8624 *a, int mode)
-{
-	a->play_mode = mode;
-	return 0;
-}
-static int aw8624_haptic_play_go(struct aw8624 *a, bool on)
-{
-	(void)a;
-	(void)on;
-	return 0;
-}
-static void aw8624_haptic_set_repeat_wav_seq(struct aw8624 *a, int seq)
-{
-	(void)a;
-	wavseq = seq;
-}
-static void aw8624_haptic_play_repeat_seq(struct aw8624 *a, bool on)
-{
-	if (on) {
-		a->play_mode = AW8624_HAPTIC_RAM_LOOP_MODE;
-		start_count++;
-		if (preempt_during_repeat_start) {
-			preempt_during_repeat_start = false;
-			a->play_generation++;
-		}
-		if (stop_during_repeat_start) {
-			stop_during_repeat_start = false;
-			WRITE_ONCE(a->state, 0);
-			a->play_generation++;
-		}
-	}
-}
-static void aw8624_haptic_start(struct aw8624 *a)
-{
-	(void)a;
-	start_count++;
-}
-static int aw8624_haptic_upload_lra(struct aw8624 *a, int mode)
+static int aw8624_haptic_upload_lra(struct aw8624 *dev, int mode)
 {
 	upload_lra_calls++;
 	upload_lra_last_mode = mode;
 	if (replace_before_request) {
 		replace_before_request = false;
-		a->play_generation++;
+		dev->play_generation++;
 	}
 	return upload_lra_error;
 }
-static int aw8624_haptic_get_vbat(struct aw8624 *a)
+static int aw8624_haptic_get_vbat(struct aw8624 *dev)
 {
 	get_vbat_calls++;
 	if (get_vbat_error)
 		return get_vbat_error;
-	a->vbat = get_vbat_next ? get_vbat_next : 4050;
+	dev->vbat = get_vbat_next ? get_vbat_next : 4050;
 	return 0;
 }
-static void aw8624_haptic_cont(struct aw8624 *a)
+static void aw8624_haptic_set_rtp_aei(struct aw8624 *dev, bool on)
 {
-	a->play_mode = AW8624_HAPTIC_CONT_MODE;
-	start_count++;
-}
-static void aw8624_haptic_set_rtp_aei(struct aw8624 *a, bool on)
-{
-	(void)a;
+	(void)dev;
 	(void)on;
 }
-static void aw8624_interrupt_clear(struct aw8624 *a)
+static int aw8624_haptic_rtp_init(struct aw8624 *dev)
 {
-	(void)a;
-}
-static int aw8624_haptic_rtp_init(struct aw8624 *a)
-{
-	a->rtp_init = preload_streaming;
+	dev->rtp_init = preload_streaming;
 	return rtp_result;
 }
+static unsigned char aw8624_haptic_rtp_get_fifo_afi(struct aw8624 *dev)
+{
+	(void)dev;
+	return 1;
+}
+static int aw8624_i2c_writes(struct aw8624 *dev, unsigned char reg_addr,
+			     unsigned char *buf, unsigned int len)
+{
+	(void)dev;
+	(void)reg_addr;
+	(void)buf;
+	return (int)len + 1;
+}
+static void aw8624_interrupt_clear(struct aw8624 *dev);
+static int aw8624_haptic_play_mode(struct aw8624 *dev, unsigned char play_mode);
+static int aw8624_haptic_play_go(struct aw8624 *dev, bool flag);
+static void aw8624_haptic_cont(struct aw8624 *dev)
+{
+	if (aw8624_haptic_play_mode(dev, AW8624_HAPTIC_CONT_MODE) < 0)
+		return;
+	aw8624_haptic_play_go(dev, true);
+}
 
+/* EXTRACT aw8624_ram_cache_invalidate */
+/* EXTRACT aw8624_ram_cache_sync */
+/* EXTRACT aw8624_interrupt_clear */
+/* EXTRACT aw8624_haptic_softreset */
+/* EXTRACT aw8624_haptic_active */
+/* EXTRACT aw8624_haptic_play_mode */
+/* EXTRACT aw8624_haptic_play_go */
 /* EXTRACT aw8624_recover_delay_ms */
 /* EXTRACT aw8624_fault_status */
 /* EXTRACT aw8624_haptic_stop_delay */
 /* EXTRACT aw8624_schedule_recovery */
+/* EXTRACT aw8624_haptic_stop_motor */
 /* EXTRACT aw8624_haptic_stop */
+/* EXTRACT aw8624_haptic_start */
+/* EXTRACT aw8624_haptic_set_wav_seq */
+/* EXTRACT aw8624_haptic_set_wav_loop */
+/* EXTRACT aw8624_haptic_set_repeat_wav_seq */
 /* EXTRACT aw8624_haptic_set_level */
-static void aw8624_haptic_set_gain(struct aw8624 *a, u8 gain)
-{
-	a->applied_gain = gain;
-	written_gain = aw8624_haptic_set_level(a, gain);
-}
+/* EXTRACT aw8624_haptic_set_gain */
+/* EXTRACT aw8624_haptic_play_repeat_seq */
 /* EXTRACT aw8624_haptic_apply_vbat_comp */
 /* EXTRACT aw8624_vbat_work_routine */
 /* EXTRACT aw8624_haptic_ram_vbat_comp */
 /* EXTRACT aw8624_haptic_effect_strength */
 /* EXTRACT aw8624_pick_ram_wave */
 /* EXTRACT aw8624_resolve_ram_effect */
+/* EXTRACT aw8624_haptic_wake_ram */
+/* EXTRACT aw8624_ram_write_seq */
+/* EXTRACT aw8624_ram_write_loop */
+/* EXTRACT aw8624_ram_write_gain */
 /* EXTRACT aw8624_haptic_play_ram */
 /* EXTRACT aw8624_haptic_play_seq */
 /* EXTRACT aw8624_haptic_play_effect_seq */
+/* EXTRACT aw8624_haptic_audio_work_routine */
 /* EXTRACT aw8624_next_play_gen */
 /* EXTRACT aw8624_haptics_upload_effect */
 /* EXTRACT aw8624_haptics_playback */
@@ -539,15 +719,55 @@ static void aw8624_haptic_set_gain(struct aw8624 *a, u8 gain)
 /* EXTRACT aw8624_haptics_set_gain */
 /* EXTRACT aw8624_activate_test_store */
 /* EXTRACT aw8624_activate_store */
+/* EXTRACT aw8624_i2c_reg_store */
+/* EXTRACT aw8624_index_store */
+/* EXTRACT aw8624_gain_store */
+/* EXTRACT aw8624_ulevel_store */
+/* EXTRACT aw8624_seq_store */
+/* EXTRACT aw8624_loop_store */
 /* EXTRACT aw8624_block_new_effects */
 /* EXTRACT aw8624_quiesce */
+/* EXTRACT aw8624_idle_standby_work_routine */
 /* EXTRACT aw8624_vibrator_work_routine */
 /* EXTRACT aw8624_gain_work_routine */
 /* EXTRACT aw8624_rtp_work_routine */
+/* EXTRACT aw8624_irq */
+
+static int aw8624_read_chipid(struct aw8624 *dev)
+{
+	recover_read_chipid_calls++;
+	if (!recover_read_chipid_err)
+		aw8624_haptic_softreset(dev);
+	return recover_read_chipid_err;
+}
+static int aw8624_haptic_chip_init(struct aw8624 *dev)
+{
+	recover_chip_init_calls++;
+	mutex_lock(&dev->lock);
+	dev->ram_warm_idle = false;
+	aw8624_ram_cache_invalidate(dev);
+	aw8624_haptic_play_mode(dev, AW8624_HAPTIC_STANDBY_MODE);
+	mutex_unlock(&dev->lock);
+	return 0;
+}
+static bool aw8624_container_update(struct aw8624 *dev, struct aw8624_container *cont)
+{
+	(void)cont;
+	recover_container_calls++;
+	mutex_lock(&dev->lock);
+	aw8624_ram_cache_invalidate(dev);
+	mutex_unlock(&dev->lock);
+	return true;
+}
+static int aw8624_ram_update(struct aw8624 *dev)
+{
+	dev->ram_init = 1;
+	return 0;
+}
+/* EXTRACT aw8624_recover_work */
 
 static struct ff_device ff = {.max_effects = 32};
 static struct input_dev input;
-static struct aw8624 a;
 static struct predefined pre[11];
 static struct aw8624_ff_effect slots[32];
 static void setup(void)
@@ -556,11 +776,18 @@ static void setup(void)
 	memset(&input, 0, sizeof(input));
 	memset(slots, 0, sizeof(slots));
 	memset(pre, 0, sizeof(pre));
+	memset(mock_regs, 0, sizeof(mock_regs));
+	mock_regs[AW8624_REG_SYSCTRL] = 0x41; /* WAVDAT_MODE_1X | PLAY_MODE_RAM | STANDBY */
+	reset_i2c_stats();
+	i2c_fail_write_reg = i2c_fail_read_reg = -1;
+	i2c_fail_err = -EIO;
 	assert(!pthread_mutex_init(&a.lock, NULL));
 	assert(!pthread_mutex_init(&a.rtp_lock, NULL));
+	assert(!pthread_mutex_init(&a.haptic_audio.lock, NULL));
 	assert(!pthread_mutex_init(&input.event_lock, NULL));
 	a.input_dev = &input;
 	a.work_queue = &a;
+	a.irq_gpio = -1;
 	input.drvdata = &a;
 	input.ff = &ff;
 	a.ff_effects = slots;
@@ -589,13 +816,18 @@ static void setup(void)
 	upload_lra_last_mode = -1;
 	upload_lra_error = 0;
 	get_vbat_calls = get_vbat_error = vbat_work_mod_calls = vbat_work_canceled = 0;
+	idle_standby_mod_calls = idle_standby_canceled = idle_standby_canceled_sync = 0;
 	get_vbat_next = 0;
-	vbat_work_last_delay = 0;
+	vbat_work_last_delay = idle_standby_last_delay = 0;
+	recover_read_chipid_calls = recover_chip_init_calls = recover_container_calls = 0;
+	recover_read_chipid_err = irq_disable_calls = irq_enable_calls = 0;
+	aw8624_lock_depth = 0;
 	jiffies = 0;
 	fw_error = fw_delay_ms = fw_action = fake_clock = rtp_result = preload_streaming =
 	    fail_vmalloc = fw_calls = 0;
 	replace_before_request = false;
-	play_arrives_during_stop = preempt_during_repeat_start = stop_during_repeat_start = false;
+	play_arrives_during_stop = suspend_arrives_during_stop = false;
+	preempt_during_repeat_start = stop_during_repeat_start = false;
 	play_during_stop_slot = 0;
 	event_lock_depth = 0;
 	hrtimer_start_event_lock_depth = 0;
@@ -612,6 +844,10 @@ static void cleanup(void)
 {
 	free(aw8624_rtp);
 	aw8624_rtp = NULL;
+	free(aw8624_ram_fw);
+	aw8624_ram_fw = NULL;
+	assert(aw8624_lock_depth == 0);
+	assert(!pthread_mutex_destroy(&a.haptic_audio.lock));
 	assert(!pthread_mutex_destroy(&a.lock));
 	assert(!pthread_mutex_destroy(&a.rtp_lock));
 	assert(!pthread_mutex_destroy(&input.event_lock));
@@ -763,6 +999,13 @@ static void test_gain_and_slots(void)
 		previous = a.level;
 	}
 	/* HAL strengths stay ordered without exceeding the software reference. */
+	assert(AW8624_GAIN_FULL == 0x80);
+	assert(AW8624_GAIN_LIGHT == 0x49);
+	assert(AW8624_GAIN_MEDIUM == 0x74);
+	assert(AW8624_GAIN_STRONG == 0x7C);
+	assert(AW8624_GAIN_LIGHT < AW8624_GAIN_MEDIUM &&
+	       AW8624_GAIN_MEDIUM < AW8624_GAIN_STRONG &&
+	       AW8624_GAIN_STRONG <= AW8624_GAIN_FULL);
 	aw8624_haptic_effect_strength(&a, AW8624_LIGHT_MAGNITUDE);
 	assert(a.level == AW8624_GAIN_LIGHT);
 	aw8624_haptic_effect_strength(&a, AW8624_MEDIUM_MAGNITUDE);
@@ -894,9 +1137,19 @@ static void test_ram_gain(void)
 	aw8624_haptic_play_ram(&a, 0, AW8624_MEDIUM_MAGNITUDE);
 	assert(written_gain == AW8624_GAIN_MEDIUM);
 
+	a.vbat = 3900;
+	aw8624_haptic_play_ram(&a, 0, AW8624_MEDIUM_MAGNITUDE);
+	assert(written_gain == DIV_ROUND_CLOSEST(AW8624_GAIN_MEDIUM * 4200, 3900) &&
+	       written_gain < AW8624_GAIN_FULL);
+
+	a.vbat = 3700;
+	aw8624_haptic_play_ram(&a, 0, AW8624_LIGHT_MAGNITUDE);
+	assert(written_gain == DIV_ROUND_CLOSEST(AW8624_GAIN_LIGHT * 4200, 3700) &&
+	       written_gain < AW8624_GAIN_FULL);
+
 	a.vbat = 3700;
 	aw8624_haptic_play_ram(&a, 0, AW8624_MEDIUM_MAGNITUDE);
-	assert(written_gain == DIV_ROUND_CLOSEST(AW8624_GAIN_MEDIUM * 4200, 3700));
+	assert(written_gain == AW8624_GAIN_FULL);
 
 	a.vbat = 3200;
 	aw8624_haptic_play_ram(&a, 0, AW8624_STRONG_MAGNITUDE);
@@ -1035,7 +1288,11 @@ static void test_quiesce(void)
 	a.haptic_audio.timer.active = true;
 	a.haptic_audio.work.queued = 1;
 	a.gain_work.queued = 1;
+	a.idle_standby_work.queued = 1;
 	a.vbat_work.queued = 1;
+	a.play_mode = AW8624_HAPTIC_RAM_MODE;
+	a.ram_warm_idle = true;
+	a.ram_cache.valid = 0xff;
 	a.last_play_gen = 9;
 	a.rtp_init = 1;
 	a.rtp_cnt = 10;
@@ -1048,6 +1305,12 @@ static void test_quiesce(void)
 	assert(!a.haptic_audio.timer.active && !a.haptic_audio.work.queued);
 	assert(!a.rtp_work.queued && !a.gain_work.queued && !a.vbat_work.queued &&
 	       vbat_work_canceled == 1);
+	assert(!a.idle_standby_work.queued && idle_standby_canceled_sync == 1);
+	assert(a.play_mode == AW8624_HAPTIC_STANDBY_MODE && !a.ram_warm_idle);
+	assert(a.ram_cache.valid == 0);
+	assert((mock_regs[AW8624_REG_SYSCTRL] & AW8624_BIT_SYSCTRL_STANDBY) != 0);
+	assert((mock_regs[AW8624_REG_SYSINTM] & AW8624_BIT_SYSINTM_UVLO_OFF) != 0);
+	assert(stop_reads == 1);
 	assert(upload(3, 85, AW8624_STRONG_MAGNITUDE, data) == -EBUSY);
 	play(3, 1);
 	assert(!a.state && !a.rtp_work.queued);
@@ -1244,11 +1507,31 @@ static void test_fast_path_and_rapid_transitions(void)
 	assert(start_count == 1 && stop_reads == 0 && upload_lra_calls == 0);
 	assert(a.play_mode == AW8624_HAPTIC_RAM_MODE);
 
-	/* Stopping active RAM calls stop once, skips TRIM_LRA; duplicate stop is a no-op. */
+	/*
+	 * Stopping active RAM stops the motor immediately, keeps RAM_MODE warm
+	 * for 500 ms (duplicate stop is a true no-op that does NOT reset the
+	 * 500 ms deadline), then drops cleanly to STANDBY.
+	 */
+	idle_standby_mod_calls = idle_standby_canceled = 0;
 	play(0, 0);
 	aw8624_vibrator_work_routine(&a.vibrator_work);
 	assert(stop_reads == 1 && upload_lra_calls == 0 &&
-	       a.play_mode == AW8624_HAPTIC_STANDBY_MODE);
+	       a.play_mode == AW8624_HAPTIC_RAM_MODE && a.ram_warm_idle &&
+	       a.idle_standby_work.queued == 1 &&
+	       idle_standby_mod_calls == 1 &&
+	       idle_standby_last_delay == AW8624_IDLE_STANDBY_DELAY_MS);
+	int cancels_before_dup = idle_standby_canceled;
+	int mods_before_dup = idle_standby_mod_calls;
+
+	play(0, 0);
+	aw8624_vibrator_work_routine(&a.vibrator_work);
+	assert(stop_reads == 1 && upload_lra_calls == 0 &&
+	       a.play_mode == AW8624_HAPTIC_RAM_MODE && a.ram_warm_idle &&
+	       a.idle_standby_work.queued == 1 &&
+	       idle_standby_canceled == cancels_before_dup &&
+	       idle_standby_mod_calls == mods_before_dup);
+	aw8624_idle_standby_work_routine(&a.idle_standby_work.work);
+	assert(a.play_mode == AW8624_HAPTIC_STANDBY_MODE && !a.ram_warm_idle);
 	play(0, 0);
 	aw8624_vibrator_work_routine(&a.vibrator_work);
 	assert(stop_reads == 1 && upload_lra_calls == 0);
@@ -1422,6 +1705,695 @@ static void test_vbat_async_cache(void)
 	cleanup();
 }
 
+static void test_i2c_fast_path_ops(void)
+{
+	setup();
+	/*
+	 * play_mode() must combine PLAY_MODE and ACTIVE into ONE SYSCTRL RMW
+	 * while preserving unrelated upper bits (e.g. WAVDAT_MODE = 0x40).
+	 */
+	mock_regs[AW8624_REG_SYSCTRL] = 0x41; /* 1X | RAM | STANDBY */
+	mock_regs[AW8624_REG_SYSINTM] = AW8624_BIT_SYSINTM_UVLO_OFF;
+	reset_i2c_stats();
+	aw8624_haptic_play_mode(&a, AW8624_HAPTIC_RAM_MODE);
+	assert(a.play_mode == AW8624_HAPTIC_RAM_MODE && !a.ram_warm_idle);
+	assert(reg_read_count[AW8624_REG_SYSCTRL] == 1 &&
+	       reg_write_count[AW8624_REG_SYSCTRL] == 1);
+	assert(mock_regs[AW8624_REG_SYSCTRL] == 0x40);
+	assert((a.ram_cache.valid & AW8624_RAM_CACHE_SYSCTRL) &&
+	       a.ram_cache.sysctrl == 0x40);
+	assert(reg_read_count[AW8624_REG_SYSINT] == 1);
+	assert(reg_read_count[AW8624_REG_SYSINTM] == 1 &&
+	       reg_write_count[AW8624_REG_SYSINTM] == 1);
+	assert((mock_regs[AW8624_REG_SYSINTM] & AW8624_BIT_SYSINTM_UVLO_OFF) == 0);
+
+	/* start() when already active must NOT re-run active() or read GO. */
+	reset_i2c_stats();
+	start_count = 0;
+	aw8624_haptic_start(&a);
+	assert(start_count == 1);
+	assert(i2c_read_total == 0 && i2c_write_total == 1);
+	assert(reg_write_count[AW8624_REG_GO] == 1 &&
+	       mock_regs[AW8624_REG_GO] == AW8624_BIT_GO_ENABLE);
+
+	/* play_go(false) uses a direct 1-byte write with zero reads. */
+	reset_i2c_stats();
+	assert(aw8624_haptic_play_go(&a, false) == 0);
+	assert(i2c_read_total == 0 && i2c_write_total == 1);
+	assert(reg_write_count[AW8624_REG_GO] == 1 &&
+	       mock_regs[AW8624_REG_GO] == AW8624_BIT_GO_DISABLE);
+
+	/* RTP, CONT, TRIG, RAM_LOOP each set PLAY_MODE | ACTIVE in 1 SYSCTRL RMW
+	 * and clear AW8624_RAM_CACHE_SYSCTRL.
+	 */
+	reset_i2c_stats();
+	assert(aw8624_haptic_play_mode(&a, AW8624_HAPTIC_RTP_MODE) == 0);
+	assert(reg_read_count[AW8624_REG_SYSCTRL] == 1 &&
+	       reg_write_count[AW8624_REG_SYSCTRL] == 1 &&
+	       mock_regs[AW8624_REG_SYSCTRL] == (0x40 | AW8624_BIT_SYSCTRL_PLAY_MODE_RTP) &&
+	       (a.ram_cache.valid & AW8624_RAM_CACHE_SYSCTRL) == 0);
+
+	reset_i2c_stats();
+	assert(aw8624_haptic_play_mode(&a, AW8624_HAPTIC_CONT_MODE) == 0);
+	assert(reg_read_count[AW8624_REG_SYSCTRL] == 1 &&
+	       reg_write_count[AW8624_REG_SYSCTRL] == 1 &&
+	       mock_regs[AW8624_REG_SYSCTRL] == (0x40 | AW8624_BIT_SYSCTRL_PLAY_MODE_CONT) &&
+	       (a.ram_cache.valid & AW8624_RAM_CACHE_SYSCTRL) == 0);
+
+	reset_i2c_stats();
+	assert(aw8624_haptic_play_mode(&a, AW8624_HAPTIC_TRIG_MODE) == 0);
+	assert(reg_read_count[AW8624_REG_SYSCTRL] == 1 &&
+	       reg_write_count[AW8624_REG_SYSCTRL] == 1 &&
+	       mock_regs[AW8624_REG_SYSCTRL] == 0x40 &&
+	       (a.ram_cache.valid & AW8624_RAM_CACHE_SYSCTRL) == 0);
+
+	/* STANDBY sets UVLO_OFF, sets SYSCTRL STANDBY, and clears SYSCTRL cache. */
+	a.ram_cache.valid |= AW8624_RAM_CACHE_SYSCTRL;
+	reset_i2c_stats();
+	assert(aw8624_haptic_play_mode(&a, AW8624_HAPTIC_STANDBY_MODE) == 0);
+	assert(a.play_mode == AW8624_HAPTIC_STANDBY_MODE);
+	assert((a.ram_cache.valid & AW8624_RAM_CACHE_SYSCTRL) == 0);
+	assert((mock_regs[AW8624_REG_SYSINTM] & AW8624_BIT_SYSINTM_UVLO_OFF) != 0);
+	assert(mock_regs[AW8624_REG_SYSCTRL] == 0x41);
+
+	/* STANDBY on SYSCTRL read failure must NOT clobber WAVDAT_MODE to 0. */
+	mock_regs[AW8624_REG_SYSCTRL] = 0x40;
+	i2c_fail_read_reg = AW8624_REG_SYSCTRL;
+	reset_i2c_stats();
+	assert(aw8624_haptic_play_mode(&a, AW8624_HAPTIC_STANDBY_MODE) < 0);
+	assert(reg_write_count[AW8624_REG_SYSCTRL] == 0 && mock_regs[AW8624_REG_SYSCTRL] == 0x40);
+	i2c_fail_read_reg = -1;
+	mock_regs[AW8624_REG_SYSCTRL] = 0x41;
+
+	/* start() called directly from STANDBY still wakes via active() first. */
+	reset_i2c_stats();
+	start_count = 0;
+	aw8624_haptic_start(&a);
+	assert(start_count == 1);
+	assert(reg_write_count[AW8624_REG_SYSCTRL] == 1 &&
+	       mock_regs[AW8624_REG_SYSCTRL] == 0x40);
+	assert(reg_read_count[AW8624_REG_SYSINT] == 1);
+	assert(reg_write_count[AW8624_REG_SYSINTM] == 1);
+	assert(reg_read_count[AW8624_REG_GO] == 0 && reg_write_count[AW8624_REG_GO] == 1);
+
+	/* SYSCTRL read failure must NOT overwrite SYSCTRL, claim active, or unmask UVLO. */
+	a.play_mode = AW8624_HAPTIC_STANDBY_MODE;
+	a.ram_cache.valid = AW8624_RAM_CACHE_SYSCTRL;
+	mock_regs[AW8624_REG_SYSCTRL] = 0x41;
+	mock_regs[AW8624_REG_SYSINTM] = AW8624_BIT_SYSINTM_UVLO_OFF;
+	i2c_fail_read_reg = AW8624_REG_SYSCTRL;
+	reset_i2c_stats();
+	assert(aw8624_haptic_play_mode(&a, AW8624_HAPTIC_RAM_MODE) < 0);
+	assert(a.play_mode == AW8624_HAPTIC_STANDBY_MODE);
+	assert(reg_write_count[AW8624_REG_SYSCTRL] == 0);
+	assert(mock_regs[AW8624_REG_SYSCTRL] == 0x41);
+	assert((mock_regs[AW8624_REG_SYSINTM] & AW8624_BIT_SYSINTM_UVLO_OFF) != 0);
+	assert((a.ram_cache.valid & AW8624_RAM_CACHE_SYSCTRL) == 0);
+
+	/* Failed wake in play_ram / rtp_work / RAM_LOOP / CONT aborts before GO=1 or hrtimer. */
+	reset_i2c_stats();
+	start_count = 0;
+	aw8624_haptic_play_ram(&a, 0, AW8624_MEDIUM_MAGNITUDE);
+	assert(start_count == 0 && reg_write_count[AW8624_REG_GO] == 0 &&
+	       a.play_mode == AW8624_HAPTIC_STANDBY_MODE);
+
+	s16 data[3];
+	assert(upload(2, 85, AW8624_STRONG_MAGNITUDE, data) == 0);
+	play(2, 1);
+	reset_i2c_stats();
+	start_count = 0;
+	fw_calls = 0;
+	aw8624_rtp_work_routine(&a.rtp_work);
+	assert(fw_calls == 1 && start_count == 0 &&
+	       mock_regs[AW8624_REG_GO] == AW8624_BIT_GO_DISABLE &&
+	       !wake_active && a.play_mode == AW8624_HAPTIC_STANDBY_MODE);
+
+	a.state = 1;
+	a.activate_mode = AW8624_HAPTIC_ACTIVATE_RAM_LOOP_MODE;
+	a.effect_id = a.info.effect_id_boundary;
+	a.duration = 25;
+	a.timer.active = false;
+	a.play_generation++;
+	start_count = 0;
+	aw8624_vibrator_work_routine(&a.vibrator_work);
+	assert(start_count == 0 && !a.timer.active &&
+	       a.play_mode == AW8624_HAPTIC_STANDBY_MODE);
+
+	a.activate_mode = AW8624_HAPTIC_ACTIVATE_CONT_MODE;
+	a.play_generation++;
+	aw8624_vibrator_work_routine(&a.vibrator_work);
+	assert(start_count == 0 && !a.timer.active &&
+	       a.play_mode == AW8624_HAPTIC_STANDBY_MODE);
+	i2c_fail_read_reg = -1;
+
+	/* Invalid play_mode returns -EINVAL and does not touch hardware registers. */
+	reset_i2c_stats();
+	assert(aw8624_haptic_play_mode(&a, 99) == -EINVAL);
+	assert(i2c_read_total == 0 && i2c_write_total == 0);
+	cleanup();
+}
+
+static void test_ram_cache_and_invalidation(void)
+{
+	struct ff_effect c = {
+		.type = FF_CONSTANT,
+		.id = 4,
+		.replay.length = 20,
+		.u.constant.level = 0x3fff,
+	};
+	struct device sysdev = {.drvdata = &a};
+	struct device_attribute sysattr = {0};
+	s16 data[3];
+
+	setup();
+	a.ram_wave_valid_mask =
+		(1u << 0) | (1u << 3) | (1u << 5) | (1u << 6) | (1u << 9);
+	assert(upload(0, 0, AW8624_MEDIUM_MAGNITUDE, data) == 0);
+	assert(upload(1, 5, AW8624_MEDIUM_MAGNITUDE, data) == 0);
+	assert(upload(2, 1, AW8624_STRONG_MAGNITUDE, data) == 0); /* double click */
+	assert(upload(3, 0, AW8624_LIGHT_MAGNITUDE, data) == 0);
+	assert(aw8624_haptics_upload_effect(&input, &c, NULL) == 0);
+
+	/* Cold RAM play: SYSCTRL wake MUST precede WAVSEQ/WAVLOOP/DATDBG, GO=1 LAST. */
+	reset_i2c_stats();
+	play(0, 1);
+	aw8624_vibrator_work_routine(&a.vibrator_work);
+	assert(i2c_log_len >= 9);
+	int sysctrl_idx = -1, seq0_idx = -1, gain_idx = -1, go_idx = -1;
+
+	for (unsigned int i = 0; i < i2c_log_len; i++) {
+		if (!i2c_log[i].is_write)
+			continue;
+		if (i2c_log[i].reg == AW8624_REG_SYSCTRL && sysctrl_idx < 0)
+			sysctrl_idx = (int)i;
+		if (i2c_log[i].reg == AW8624_REG_WAVSEQ1 && seq0_idx < 0)
+			seq0_idx = (int)i;
+		if (i2c_log[i].reg == AW8624_REG_DATDBG && gain_idx < 0)
+			gain_idx = (int)i;
+		if (i2c_log[i].reg == AW8624_REG_GO)
+			go_idx = (int)i;
+	}
+	assert(sysctrl_idx >= 0 && seq0_idx > sysctrl_idx &&
+	       gain_idx > seq0_idx && go_idx == (int)i2c_log_len - 1);
+	assert(reg_write_count[AW8624_REG_WAVSEQ1] == 1 &&
+	       reg_write_count[AW8624_REG_WAVSEQ2] == 1 &&
+	       reg_write_count[AW8624_REG_WAVSEQ3] == 1 &&
+	       reg_write_count[AW8624_REG_WAVSEQ4] == 0);
+	assert(reg_write_count[AW8624_REG_WAVLOOP1] == 1 &&
+	       reg_write_count[AW8624_REG_WAVLOOP2] == 1 &&
+	       reg_read_count[AW8624_REG_WAVLOOP1] == 0 &&
+	       reg_read_count[AW8624_REG_WAVLOOP2] == 0);
+	assert(reg_write_count[AW8624_REG_DATDBG] == 1 &&
+	       mock_regs[AW8624_REG_DATDBG] == AW8624_GAIN_MEDIUM);
+
+	/* Warm repeat of identical effect & gain: ONLY 2 I2C writes (SYSCTRL + GO). */
+	play(0, 0);
+	aw8624_vibrator_work_routine(&a.vibrator_work);
+	assert(a.ram_warm_idle && a.play_mode == AW8624_HAPTIC_RAM_MODE);
+	reset_i2c_stats();
+	play(0, 1);
+	aw8624_vibrator_work_routine(&a.vibrator_work);
+	assert(i2c_read_total == 0 && i2c_write_total == 2);
+	assert(reg_write_count[AW8624_REG_SYSCTRL] == 1 &&
+	       mock_regs[AW8624_REG_SYSCTRL] == 0x40);
+	assert(reg_write_count[AW8624_REG_GO] == 1 &&
+	       mock_regs[AW8624_REG_GO] == AW8624_BIT_GO_ENABLE);
+
+	/* Warm play with DIFFERENT single effect (same gain): ONLY SYSCTRL + WAVSEQ1 + GO. */
+	play(0, 0);
+	aw8624_vibrator_work_routine(&a.vibrator_work);
+	reset_i2c_stats();
+	play(1, 1);
+	aw8624_vibrator_work_routine(&a.vibrator_work);
+	assert(i2c_read_total == 0 && i2c_write_total == 3);
+	assert(reg_write_count[AW8624_REG_WAVSEQ1] == 1 &&
+	       mock_regs[AW8624_REG_WAVSEQ1] == 6);
+	assert(reg_write_count[AW8624_REG_WAVSEQ2] == 0 &&
+	       reg_write_count[AW8624_REG_WAVSEQ3] == 0 &&
+	       reg_write_count[AW8624_REG_WAVLOOP1] == 0 &&
+	       reg_write_count[AW8624_REG_WAVLOOP2] == 0 &&
+	       reg_write_count[AW8624_REG_DATDBG] == 0);
+
+	/* Warm play with DIFFERENT gain (same effect): ONLY SYSCTRL + WAVSEQ1 + DATDBG + GO. */
+	play(1, 0);
+	aw8624_vibrator_work_routine(&a.vibrator_work);
+	reset_i2c_stats();
+	play(3, 1);
+	aw8624_vibrator_work_routine(&a.vibrator_work);
+	assert(i2c_read_total == 0 && i2c_write_total == 4);
+	assert(reg_write_count[AW8624_REG_WAVSEQ1] == 1 &&
+	       reg_write_count[AW8624_REG_DATDBG] == 1 &&
+	       mock_regs[AW8624_REG_DATDBG] == AW8624_GAIN_LIGHT);
+
+	/* Double click caches WAVSEQ1..4; subsequent double click hits all 7 regs. */
+	play(3, 0);
+	aw8624_vibrator_work_routine(&a.vibrator_work);
+	reset_i2c_stats();
+	play(2, 1);
+	aw8624_vibrator_work_routine(&a.vibrator_work);
+	assert(mock_regs[AW8624_REG_WAVSEQ1] == 10 &&
+	       mock_regs[AW8624_REG_WAVSEQ2] == (AW8624_BIT_WAVSEQ2_WAIT | 2) &&
+	       mock_regs[AW8624_REG_WAVSEQ3] == 10 &&
+	       mock_regs[AW8624_REG_WAVSEQ4] == 0 &&
+	       mock_regs[AW8624_REG_DATDBG] == AW8624_GAIN_STRONG);
+	assert(reg_write_count[AW8624_REG_WAVSEQ4] == 1);
+	play(2, 0);
+	aw8624_vibrator_work_routine(&a.vibrator_work);
+	reset_i2c_stats();
+	play(2, 1);
+	aw8624_vibrator_work_routine(&a.vibrator_work);
+	assert(i2c_read_total == 0 && i2c_write_total == 2);
+
+	/* Single -> Double again reuses cached WAVSEQ4 == 0 (never rewrites WAVSEQ4). */
+	play(2, 0);
+	aw8624_vibrator_work_routine(&a.vibrator_work);
+	play(0, 1);
+	aw8624_vibrator_work_routine(&a.vibrator_work);
+	play(0, 0);
+	aw8624_vibrator_work_routine(&a.vibrator_work);
+	reset_i2c_stats();
+	play(2, 1);
+	aw8624_vibrator_work_routine(&a.vibrator_work);
+	assert(reg_write_count[AW8624_REG_WAVSEQ1] == 1 &&
+	       reg_write_count[AW8624_REG_WAVSEQ2] == 1 &&
+	       reg_write_count[AW8624_REG_WAVSEQ3] == 1 &&
+	       reg_write_count[AW8624_REG_WAVSEQ4] == 0);
+
+	/* Transient I2C write errors must NOT poison cache (next play retries). */
+	play(2, 0);
+	aw8624_vibrator_work_routine(&a.vibrator_work);
+	i2c_fail_write_reg = AW8624_REG_DATDBG;
+	play(3, 1);
+	aw8624_vibrator_work_routine(&a.vibrator_work);
+	assert((a.ram_cache.valid & AW8624_RAM_CACHE_GAIN) == 0);
+	assert(mock_regs[AW8624_REG_DATDBG] == AW8624_GAIN_STRONG);
+	i2c_fail_write_reg = -1;
+	play(3, 0);
+	aw8624_vibrator_work_routine(&a.vibrator_work);
+	reset_i2c_stats();
+	play(3, 1);
+	aw8624_vibrator_work_routine(&a.vibrator_work);
+	assert(reg_write_count[AW8624_REG_DATDBG] == 1 &&
+	       mock_regs[AW8624_REG_DATDBG] == AW8624_GAIN_LIGHT &&
+	       (a.ram_cache.valid & AW8624_RAM_CACHE_GAIN));
+
+	/* SYSCTRL warm wake write error clears SYSCTRL cache and falls back cleanly. */
+	play(3, 0);
+	aw8624_vibrator_work_routine(&a.vibrator_work);
+	i2c_fail_write_reg = AW8624_REG_SYSCTRL;
+	start_count = 0;
+	play(3, 1);
+	aw8624_vibrator_work_routine(&a.vibrator_work);
+	assert((a.ram_cache.valid & AW8624_RAM_CACHE_SYSCTRL) == 0 &&
+	       a.play_mode == AW8624_HAPTIC_STANDBY_MODE && start_count == 0);
+	i2c_fail_write_reg = -1;
+
+	/* Verify complete cache invalidation on EVERY required trigger. */
+	/* 1. RAM_LOOP_MODE */
+	play(0, 1);
+	aw8624_vibrator_work_routine(&a.vibrator_work);
+	assert(a.ram_cache.valid != 0);
+	play(4, 1);
+	aw8624_vibrator_work_routine(&a.vibrator_work);
+	assert(a.play_mode == AW8624_HAPTIC_RAM_LOOP_MODE && a.ram_cache.valid == 0);
+
+	/* 2. haptic_audio PLAY_ENABLE & PLAY_GAIN */
+	play(0, 1);
+	aw8624_vibrator_work_routine(&a.vibrator_work);
+	assert((a.ram_cache.valid & (AW8624_RAM_CACHE_SEQ0 | AW8624_RAM_CACHE_LOOP0 |
+				     AW8624_RAM_CACHE_GAIN)) ==
+	       (AW8624_RAM_CACHE_SEQ0 | AW8624_RAM_CACHE_LOOP0 | AW8624_RAM_CACHE_GAIN));
+	a.haptic_audio.cnt = 0;
+	a.haptic_audio.data[0] = (struct haptic_ctr){
+		.cmd = AW8624_HAPTIC_CMD_ENABLE,
+		.play = AW8624_HAPTIC_PLAY_ENABLE,
+		.wavseq = 3,
+		.loop = 1,
+		.gain = 0x50,
+	};
+	aw8624_haptic_audio_work_routine(&a.haptic_audio.work);
+	assert((a.ram_cache.valid & (AW8624_RAM_CACHE_SEQ0 | AW8624_RAM_CACHE_LOOP0 |
+				     AW8624_RAM_CACHE_GAIN)) == 0);
+	play(0, 1);
+	aw8624_vibrator_work_routine(&a.vibrator_work);
+	assert(a.ram_cache.valid & AW8624_RAM_CACHE_GAIN);
+	a.haptic_audio.cnt = 0;
+	a.haptic_audio.data[0] = (struct haptic_ctr){
+		.cmd = AW8624_HAPTIC_CMD_ENABLE,
+		.play = AW8624_HAPTIC_PLAY_GAIN,
+		.gain = 0x30,
+	};
+	aw8624_haptic_audio_work_routine(&a.haptic_audio.work);
+	assert((a.ram_cache.valid & AW8624_RAM_CACHE_GAIN) == 0);
+
+	/* 3. sysfs reg_store drops warm-idle cleanly into STANDBY before raw write. */
+	play(0, 1);
+	aw8624_vibrator_work_routine(&a.vibrator_work);
+	play(0, 0);
+	aw8624_vibrator_work_routine(&a.vibrator_work);
+	assert(a.ram_cache.valid != 0 && a.ram_warm_idle && a.idle_standby_work.queued == 1);
+	assert(aw8624_i2c_reg_store(&sysdev, &sysattr, "07 02", 5) == 5);
+	assert(a.ram_cache.valid == 0 && !a.ram_warm_idle && !a.idle_standby_work.queued &&
+	       a.play_mode == AW8624_HAPTIC_STANDBY_MODE &&
+	       (mock_regs[AW8624_REG_SYSCTRL] & AW8624_BIT_SYSCTRL_STANDBY) != 0 &&
+	       (mock_regs[AW8624_REG_SYSINTM] & AW8624_BIT_SYSINTM_UVLO_OFF) != 0 &&
+	       mock_regs[AW8624_REG_WAVSEQ1] == 0x02);
+
+	/* Raw write to SYSCTRL itself while warm-idle still takes effect after STANDBY. */
+	play(0, 1);
+	aw8624_vibrator_work_routine(&a.vibrator_work);
+	play(0, 0);
+	aw8624_vibrator_work_routine(&a.vibrator_work);
+	assert(a.ram_warm_idle && a.idle_standby_work.queued == 1);
+	assert(aw8624_i2c_reg_store(&sysdev, &sysattr, "04 40", 5) == 5);
+	assert(a.ram_cache.valid == 0 && !a.ram_warm_idle && !a.idle_standby_work.queued &&
+	       mock_regs[AW8624_REG_SYSCTRL] == 0x40);
+
+	/* 4. sysfs seq_store */
+	play(0, 1);
+	aw8624_vibrator_work_routine(&a.vibrator_work);
+	assert(a.ram_cache.valid != 0);
+	assert(aw8624_seq_store(&sysdev, &sysattr, "0 3", 3) == 3);
+	assert(a.ram_cache.valid == 0);
+
+	/* 5. sysfs loop_store */
+	play(0, 1);
+	aw8624_vibrator_work_routine(&a.vibrator_work);
+	assert(a.ram_cache.valid != 0);
+	assert(aw8624_loop_store(&sysdev, &sysattr, "0 2", 3) == 3);
+	assert(a.ram_cache.valid == 0);
+
+	/* 6. sysfs gain_store */
+	play(0, 1);
+	aw8624_vibrator_work_routine(&a.vibrator_work);
+	assert(a.ram_cache.valid != 0);
+	assert(aw8624_gain_store(&sysdev, &sysattr, "0x55", 4) == 4);
+	assert(a.ram_cache.valid == 0);
+
+	/* 7. sysfs ulevel_store */
+	play(0, 1);
+	aw8624_vibrator_work_routine(&a.vibrator_work);
+	assert(a.ram_cache.valid != 0);
+	assert(aw8624_ulevel_store(&sysdev, &sysattr, "96", 2) == 2);
+	assert(a.ram_cache.valid == 0 && a.ulevel == 96);
+	assert(aw8624_ulevel_store(&sysdev, &sysattr, "128", 3) == 3);
+
+	/* 8. sysfs index_store */
+	play(0, 1);
+	aw8624_vibrator_work_routine(&a.vibrator_work);
+	assert(a.ram_cache.valid != 0);
+	assert(aw8624_index_store(&sysdev, &sysattr, "2", 1) == 1);
+	assert(a.ram_cache.valid == 0);
+
+	/* 9. softreset */
+	play(0, 1);
+	aw8624_vibrator_work_routine(&a.vibrator_work);
+	play(0, 0);
+	aw8624_vibrator_work_routine(&a.vibrator_work);
+	assert(a.ram_cache.valid != 0 && a.ram_warm_idle && a.idle_standby_work.queued == 1);
+	aw8624_haptic_softreset(&a);
+	assert(a.ram_cache.valid == 0 && !a.ram_warm_idle && !a.idle_standby_work.queued &&
+	       a.play_mode == AW8624_HAPTIC_STANDBY_MODE &&
+	       mock_regs[AW8624_REG_ID] == 0xAA);
+
+	/* 10. recover_work (both success and read_chipid failure paths) */
+	play(0, 1);
+	aw8624_vibrator_work_routine(&a.vibrator_work);
+	play(0, 0);
+	aw8624_vibrator_work_routine(&a.vibrator_work);
+	assert(a.ram_cache.valid != 0 && a.ram_warm_idle && a.idle_standby_work.queued == 1);
+	aw8624_recover_work(&a.recover_work);
+	assert(!a.idle_standby_work.queued && !a.ram_warm_idle &&
+	       a.play_mode == AW8624_HAPTIC_STANDBY_MODE && a.ram_cache.valid == 0 &&
+	       recover_read_chipid_calls == 1 && recover_chip_init_calls == 1);
+
+	play(0, 1);
+	aw8624_vibrator_work_routine(&a.vibrator_work);
+	play(0, 0);
+	aw8624_vibrator_work_routine(&a.vibrator_work);
+	recover_read_chipid_err = -EINVAL;
+	aw8624_recover_work(&a.recover_work);
+	assert(!a.idle_standby_work.queued && !a.ram_warm_idle &&
+	       a.play_mode == AW8624_HAPTIC_STANDBY_MODE && a.ram_cache.valid == 0);
+	recover_read_chipid_err = 0;
+
+	/* 11. Rate-limited fault IRQ invalidates cache lock-free (no recover_work needed). */
+	play(0, 1);
+	aw8624_vibrator_work_routine(&a.vibrator_work);
+	play(0, 0);
+	aw8624_vibrator_work_routine(&a.vibrator_work);
+	assert(a.ram_cache.valid != 0 && a.ram_warm_idle);
+	/* Place recover_after in the future so aw8624_schedule_recovery skips queueing. */
+	a.recover_work.queued = 0;
+	a.recover_after = jiffies + AW8624_RECOVER_INTERVAL_MS;
+	mock_regs[AW8624_REG_SYSINT] = AW8624_BIT_SYSINT_UVLI;
+	/* Must not take aw8624->lock (simulate lock held by rtp_work). */
+	mutex_lock(&a.lock);
+	assert(aw8624_irq(0, &a) == IRQ_HANDLED);
+	mutex_unlock(&a.lock);
+	mock_regs[AW8624_REG_SYSINT] = 0;
+	assert(a.recover_work.queued == 0 && atomic_read(&a.ram_cache_stale) == 1);
+
+	/* Next play consumes ram_cache_stale, skips warm shortcut, rewrites all RAM regs. */
+	reset_i2c_stats();
+	stop_reads = 0;
+	play(0, 1);
+	aw8624_vibrator_work_routine(&a.vibrator_work);
+	assert(atomic_read(&a.ram_cache_stale) == 0 && stop_reads == 1);
+	assert(reg_read_count[AW8624_REG_SYSCTRL] == 1 &&
+	       reg_write_count[AW8624_REG_SYSCTRL] == 1 &&
+	       reg_write_count[AW8624_REG_WAVSEQ1] == 1 &&
+	       reg_write_count[AW8624_REG_WAVLOOP1] == 1 &&
+	       reg_write_count[AW8624_REG_DATDBG] == 1 &&
+	       reg_write_count[AW8624_REG_GO] == 2);
+
+	/* Fault IRQ during warm-idle + stop drops immediately to STANDBY (no warm re-arm). */
+	play(0, 0);
+	aw8624_vibrator_work_routine(&a.vibrator_work);
+	assert(a.ram_warm_idle && a.idle_standby_work.queued == 1);
+	mock_regs[AW8624_REG_SYSINT] = AW8624_BIT_SYSINT_UVLI;
+	assert(aw8624_irq(0, &a) == IRQ_HANDLED);
+	mock_regs[AW8624_REG_SYSINT] = 0;
+	idle_standby_mod_calls = 0;
+	play(0, 0);
+	aw8624_vibrator_work_routine(&a.vibrator_work);
+	assert(a.play_mode == AW8624_HAPTIC_STANDBY_MODE && !a.ram_warm_idle &&
+	       a.ram_cache.valid == 0 && idle_standby_mod_calls == 0);
+
+	/* Fault IRQ during warm-idle + idle_standby_work enters STANDBY and wipes cache. */
+	play(0, 1);
+	aw8624_vibrator_work_routine(&a.vibrator_work);
+	play(0, 0);
+	aw8624_vibrator_work_routine(&a.vibrator_work);
+	assert(a.ram_warm_idle && a.ram_cache.valid != 0);
+	mock_regs[AW8624_REG_SYSINT] = AW8624_BIT_SYSINT_UVLI;
+	assert(aw8624_irq(0, &a) == IRQ_HANDLED);
+	mock_regs[AW8624_REG_SYSINT] = 0;
+	aw8624_idle_standby_work_routine(&a.idle_standby_work.work);
+	assert(a.play_mode == AW8624_HAPTIC_STANDBY_MODE && !a.ram_warm_idle &&
+	       a.ram_cache.valid == 0 && atomic_read(&a.ram_cache_stale) == 0);
+	cleanup();
+}
+
+static void test_warm_standby_grace_window_and_races(void)
+{
+	struct ff_effect c = {
+		.type = FF_CONSTANT,
+		.id = 4,
+		.replay.length = 25,
+		.u.constant.level = 0x3fff,
+	};
+	s16 data[3];
+
+	setup();
+	assert(AW8624_IDLE_STANDBY_DELAY_MS == 500);
+	assert(AW8624_IDLE_STANDBY_DELAY_MS < AW8624_VBAT_REFRESH_DELAY_MS);
+	a.ram_vbat_comp = AW8624_HAPTIC_RAM_VBAT_COMP_ENABLE;
+	a.vbat = 4200;
+	a.vbat_updated_at = 0;
+	assert(upload(0, 0, AW8624_MEDIUM_MAGNITUDE, data) == 0);
+	assert(upload(1, 5, AW8624_STRONG_MAGNITUDE, data) == 0);
+	assert(upload(2, 85, AW8624_STRONG_MAGNITUDE, data) == 0);
+	assert(aw8624_haptics_upload_effect(&input, &c, NULL) == 0);
+
+	/* Typing burst: Tap 1 (cold), Off 1 (warm-idle 500ms), Tap 2 (2-write fast path). */
+	jiffies = AW8624_VBAT_CACHE_MS;
+	play(0, 1);
+	aw8624_vibrator_work_routine(&a.vibrator_work);
+	assert(a.play_mode == AW8624_HAPTIC_RAM_MODE && !a.ram_warm_idle);
+	assert(vbat_work_mod_calls == 1 && vbat_work_last_delay == AW8624_VBAT_REFRESH_DELAY_MS);
+
+	reset_i2c_stats();
+	stop_reads = 0;
+	play(0, 0);
+	aw8624_vibrator_work_routine(&a.vibrator_work);
+	assert(stop_reads == 1 && reg_write_count[AW8624_REG_GO] == 1 &&
+	       mock_regs[AW8624_REG_GO] == AW8624_BIT_GO_DISABLE);
+	assert(reg_write_count[AW8624_REG_SYSCTRL] == 0 &&
+	       reg_write_count[AW8624_REG_SYSINTM] == 0);
+	assert(a.play_mode == AW8624_HAPTIC_RAM_MODE && a.ram_warm_idle);
+	assert(a.idle_standby_work.queued == 1 &&
+	       idle_standby_last_delay == AW8624_IDLE_STANDBY_DELAY_MS);
+
+	/* Tap 2 within 500 ms cancels idle_standby_work and uses 2-byte fast path. */
+	reset_i2c_stats();
+	stop_reads = 0;
+	play(0, 1);
+	aw8624_vibrator_work_routine(&a.vibrator_work);
+	assert(!a.idle_standby_work.queued && !a.ram_warm_idle && stop_reads == 0);
+	assert(i2c_read_total == 0 && i2c_write_total == 2);
+
+	/* Back-to-back Tap 3 (val=1 without val=0) stops motor without standby toggle. */
+	reset_i2c_stats();
+	stop_reads = 0;
+	play(0, 1);
+	aw8624_vibrator_work_routine(&a.vibrator_work);
+	assert(stop_reads == 1 && reg_write_count[AW8624_REG_SYSINTM] == 0 &&
+	       reg_read_count[AW8624_REG_SYSINT] == 0 &&
+	       reg_write_count[AW8624_REG_SYSCTRL] == 1 &&
+	       reg_write_count[AW8624_REG_GO] == 2);
+
+	/* Off 3 arms 500 ms grace window; duplicate stop must NOT reset deadline. */
+	idle_standby_mod_calls = idle_standby_canceled = 0;
+	play(0, 0);
+	aw8624_vibrator_work_routine(&a.vibrator_work);
+	assert(a.ram_warm_idle && a.play_mode == AW8624_HAPTIC_RAM_MODE &&
+	       idle_standby_mod_calls == 1);
+	int warm_cancels = idle_standby_canceled;
+
+	play(0, 0);
+	aw8624_vibrator_work_routine(&a.vibrator_work);
+	assert(a.ram_warm_idle && a.play_mode == AW8624_HAPTIC_RAM_MODE &&
+	       idle_standby_mod_calls == 1 && idle_standby_canceled == warm_cancels);
+	aw8624_vbat_work_routine(&a.vbat_work.work);
+	assert(get_vbat_calls == 0);
+
+	/* Redundant stop after suspended=true cancels warm-idle and forces STANDBY. */
+	a.suspended = true;
+	play(0, 0);
+	aw8624_vibrator_work_routine(&a.vibrator_work);
+	assert(a.play_mode == AW8624_HAPTIC_STANDBY_MODE && !a.ram_warm_idle &&
+	       !a.idle_standby_work.queued);
+	a.suspended = false;
+
+	/* Re-enter warm-idle so subsequent standby & vbat tests run cleanly. */
+	play(0, 1);
+	aw8624_vibrator_work_routine(&a.vibrator_work);
+	play(0, 0);
+	aw8624_vibrator_work_routine(&a.vibrator_work);
+	assert(a.ram_warm_idle && a.play_mode == AW8624_HAPTIC_RAM_MODE);
+
+	/* Race guards on idle_standby_work: active state, suspended, shutting_down skip. */
+	a.state = 1;
+	aw8624_idle_standby_work_routine(&a.idle_standby_work.work);
+	assert(a.play_mode == AW8624_HAPTIC_RAM_MODE && a.ram_warm_idle);
+	a.state = 0;
+	a.suspended = true;
+	aw8624_idle_standby_work_routine(&a.idle_standby_work.work);
+	assert(a.play_mode == AW8624_HAPTIC_RAM_MODE && a.ram_warm_idle);
+	a.suspended = false;
+	a.shutting_down = true;
+	aw8624_idle_standby_work_routine(&a.idle_standby_work.work);
+	assert(a.play_mode == AW8624_HAPTIC_RAM_MODE && a.ram_warm_idle);
+	a.shutting_down = false;
+
+	/* At 500 ms, idle_standby_work transitions to STANDBY while keeping seq/loop/gain cache. */
+	reset_i2c_stats();
+	aw8624_idle_standby_work_routine(&a.idle_standby_work.work);
+	assert(a.play_mode == AW8624_HAPTIC_STANDBY_MODE && !a.ram_warm_idle);
+	assert((mock_regs[AW8624_REG_SYSCTRL] & AW8624_BIT_SYSCTRL_STANDBY) != 0);
+	assert((mock_regs[AW8624_REG_SYSINTM] & AW8624_BIT_SYSINTM_UVLO_OFF) != 0);
+	assert((a.ram_cache.valid & (AW8624_RAM_CACHE_SEQ0 | AW8624_RAM_CACHE_LOOP0 |
+				     AW8624_RAM_CACHE_GAIN)) ==
+	       (AW8624_RAM_CACHE_SEQ0 | AW8624_RAM_CACHE_LOOP0 | AW8624_RAM_CACHE_GAIN));
+
+	/* At 1000 ms, vbat_work sees STANDBY and refreshes vbat cleanly. */
+	get_vbat_next = 3900;
+	aw8624_vbat_work_routine(&a.vbat_work.work);
+	assert(get_vbat_calls == 1 && a.vbat == 3900);
+
+	/* Cold Tap 4 after standby still hits WAVSEQ/WAVLOOP cache, updates only DATDBG for new vbat. */
+	reset_i2c_stats();
+	play(0, 1);
+	aw8624_vibrator_work_routine(&a.vibrator_work);
+	assert(reg_write_count[AW8624_REG_WAVSEQ1] == 0 &&
+	       reg_write_count[AW8624_REG_WAVLOOP1] == 0 &&
+	       reg_write_count[AW8624_REG_DATDBG] == 1 &&
+	       reg_write_count[AW8624_REG_GO] == 1);
+
+	/* Stop failure (-ETIMEDOUT) during RAM off must NOT keep warm-idle; forces STANDBY + recover. */
+	stop_reads = 0;
+	stop_active_reads = 1000;
+	a.recover_work.queued = 0;
+	jiffies += AW8624_RECOVER_INTERVAL_MS;
+	idle_standby_mod_calls = 0;
+	play(0, 0);
+	aw8624_vibrator_work_routine(&a.vibrator_work);
+	assert(a.play_mode == AW8624_HAPTIC_STANDBY_MODE && !a.ram_warm_idle &&
+	       a.ram_cache.valid == 0 && idle_standby_mod_calls == 0 &&
+	       a.recover_work.queued == 1);
+	stop_active_reads = 0;
+
+	/* Suspend arriving mid-stop_motor() forces immediate STANDBY, never arms idle_standby_work. */
+	play(0, 1);
+	aw8624_vibrator_work_routine(&a.vibrator_work);
+	idle_standby_mod_calls = 0;
+	play(0, 0);
+	suspend_arrives_during_stop = true;
+	aw8624_vibrator_work_routine(&a.vibrator_work);
+	assert(a.play_mode == AW8624_HAPTIC_STANDBY_MODE && !a.ram_warm_idle &&
+	       idle_standby_mod_calls == 0);
+	a.suspended = false;
+
+	/* Non-RAM modes (RAM_LOOP, CONT, RTP) NEVER enter warm-standby on stop. */
+	idle_standby_mod_calls = 0;
+	play(4, 1);
+	aw8624_vibrator_work_routine(&a.vibrator_work);
+	assert(a.play_mode == AW8624_HAPTIC_RAM_LOOP_MODE);
+	play(4, 0);
+	aw8624_vibrator_work_routine(&a.vibrator_work);
+	assert(a.play_mode == AW8624_HAPTIC_STANDBY_MODE && !a.ram_warm_idle &&
+	       idle_standby_mod_calls == 0);
+
+	a.state = 1;
+	a.activate_mode = AW8624_HAPTIC_ACTIVATE_CONT_MODE;
+	a.duration = 20;
+	a.play_generation++;
+	aw8624_vibrator_work_routine(&a.vibrator_work);
+	assert(a.play_mode == AW8624_HAPTIC_CONT_MODE);
+	a.state = 0;
+	aw8624_vibrator_work_routine(&a.vibrator_work);
+	assert(a.play_mode == AW8624_HAPTIC_STANDBY_MODE && !a.ram_warm_idle &&
+	       idle_standby_mod_calls == 0);
+
+	/* Out-of-range effect_id or unknown mode arriving while warm-idle forces STANDBY (no leak). */
+	play(0, 1);
+	aw8624_vibrator_work_routine(&a.vibrator_work);
+	play(0, 0);
+	aw8624_vibrator_work_routine(&a.vibrator_work);
+	assert(a.ram_warm_idle && a.idle_standby_work.queued == 1);
+	a.state = 1;
+	a.activate_mode = AW8624_HAPTIC_ACTIVATE_RAM_MODE;
+	a.effect_id = 999;
+	a.play_generation++;
+	aw8624_vibrator_work_routine(&a.vibrator_work);
+	assert(a.play_mode == AW8624_HAPTIC_STANDBY_MODE && !a.ram_warm_idle &&
+	       !a.idle_standby_work.queued);
+
+	/* RTP play arriving while warm-idle cleanly exits warm-idle without double motor stop. */
+	play(0, 1);
+	aw8624_vibrator_work_routine(&a.vibrator_work);
+	play(0, 0);
+	aw8624_vibrator_work_routine(&a.vibrator_work);
+	assert(a.ram_warm_idle && a.idle_standby_work.queued == 1);
+	stop_reads = 0;
+	play(2, 1);
+	aw8624_rtp_work_routine(&a.rtp_work);
+	assert(a.play_mode == AW8624_HAPTIC_RTP_MODE && !a.ram_warm_idle &&
+	       !a.idle_standby_work.queued && stop_reads == 0);
+	cleanup();
+}
+
 int main(void)
 {
 	test_stop_delay();
@@ -1432,10 +2404,13 @@ int main(void)
 	test_nonblocking_upload_under_lock();
 	test_fast_path_and_rapid_transitions();
 	test_vbat_async_cache();
+	test_i2c_fast_path_ops();
+	test_ram_cache_and_invalidation();
+	test_warm_standby_grace_window_and_races();
 	test_timed_playback();
 	test_firmware_worker();
 	test_quiesce();
 	test_constant_and_stale_stop();
-	puts("AW8624 extracted-code tests: routing, slots, gain, timer, fast-path, durations, vbat and RTP fallback passed");
+	puts("AW8624 extracted-code tests: routing, slots, gain, timer, fast-path, cache, warm-standby, durations, vbat and RTP fallback passed");
 	return 0;
 }
