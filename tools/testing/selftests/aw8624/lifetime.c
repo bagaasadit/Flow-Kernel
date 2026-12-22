@@ -375,7 +375,7 @@ static void test_ram_wave_mask(void)
 	sram[0x36] = 0x30;
 	sram[0x3b] = 0x46;
 	sram[0x3d] = 0x20;
-	a.ram_cache.valid = 0xff;
+	a.ram_cache.valid = 0x1ff;
 	a.ram_cache_stale = 1;
 	assert(aw8624_container_update(&a, c));
 	assert(a.ram_cache.valid == 0 && a.ram_cache_stale == 0);

@@ -42,7 +42,7 @@
 #define AW8624_DEFAULT_PLAYBACK_MS          50
 /* RAM playback runs at 24 kHz (24 samples/ms); WAIT ticks are 512 samples. */
 #define AW8624_RAM_SAMPLES_PER_MS           24U
-#define AW8624_RAM_DUR_MARGIN_MS            1U
+#define AW8624_RAM_DUR_MARGIN_MS            3U
 #define AW8624_RAM_DOUBLE_WAIT_MS           43U
 /* Fast initial standby poll (~2-3.5 ms), then 1 ms polls for ~300 ms total. */
 #define AW8624_STOP_FAST_POLLS              10U
@@ -57,8 +57,6 @@
 #define AW8624_VBAT_MAX                     4500
 #define AW8624_VBAT_CACHE_MS                60000
 #define AW8624_VBAT_REFRESH_DELAY_MS        1000
-/* Keep RAM_MODE warm during typing bursts, then drop to STANDBY before VBAT. */
-#define AW8624_IDLE_STANDBY_DELAY_MS        500
 /* VBAT conversion settles in a few milliseconds; poll it with a delay. */
 #define AW8624_VBAT_POLL_TRIES              100
 #define ENABLE_PIN_CONTROL
@@ -191,13 +189,15 @@ struct fileops {
 #define AW8624_RAM_CACHE_LOOP1		(1U << 5)
 #define AW8624_RAM_CACHE_GAIN		(1U << 6)
 #define AW8624_RAM_CACHE_SYSCTRL	(1U << 7)
+#define AW8624_RAM_CACHE_SYSINTM	(1U << 8)
 
 struct aw8624_ram_cache {
 	u8 wavseq[4];
 	u8 wavloop[2];
 	u8 datdbg;
 	u8 sysctrl;
-	u8 valid;
+	u8 sysintm;
+	u16 valid;
 };
 
 struct ram {
@@ -353,7 +353,6 @@ struct aw8624 {
 	struct work_struct recover_work;
 	struct delayed_work ram_work;
 	struct delayed_work stop_work;
-	struct delayed_work idle_standby_work;
 	struct delayed_work vbat_work;
 
 	struct fileops fileops;
@@ -401,11 +400,10 @@ struct aw8624 {
 	u32 play_generation;
 	/* Last generation started by vibrator_work (protected by aw8624->lock). */
 	u32 last_play_gen;
-	/* RAM playback register cache and warm-standby state (protected by lock). */
+	/* RAM playback register cache (protected by lock). */
 	struct aw8624_ram_cache ram_cache;
-	/* Lock-free fault-IRQ cache invalidation flag consumed under lock. */
+	/* Lock-free fault-IRQ / RTP-AEI cache invalidation flag consumed under lock. */
 	atomic_t ram_cache_stale;
-	bool ram_warm_idle;
 	bool lra_trim_dirty;
 	ktime_t play_requested_at;
 	bool suspended;

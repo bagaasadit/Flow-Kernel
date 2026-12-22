@@ -34,7 +34,6 @@ header_defines = "\n".join(extract_define(header, name) for name in [
     "AW8624_STOP_MAX_POLLS",
     "AW8624_VBAT_CACHE_MS",
     "AW8624_VBAT_REFRESH_DELAY_MS",
-    "AW8624_IDLE_STANDBY_DELAY_MS",
     "AW8624_RAM_CACHE_SEQ0",
     "AW8624_RAM_CACHE_SEQ1",
     "AW8624_RAM_CACHE_SEQ2",
@@ -43,6 +42,7 @@ header_defines = "\n".join(extract_define(header, name) for name in [
     "AW8624_RAM_CACHE_LOOP1",
     "AW8624_RAM_CACHE_GAIN",
     "AW8624_RAM_CACHE_SYSCTRL",
+    "AW8624_RAM_CACHE_SYSINTM",
 ])
 gain_defines = "\n".join(extract_define(source, name) for name in [
     "AW8624_GAIN_FULL",
