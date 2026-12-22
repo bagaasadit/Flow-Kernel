@@ -16,8 +16,13 @@ typedef uint8_t u8;
 typedef uint16_t u16;
 typedef uint32_t u32;
 #define AW8624_MAX_RAM_WAVES 16
+/* EXTRACT_HEADER_DEFINES */
+#define DIV_ROUND_UP(n, d) (((n) + (d) - 1) / (d))
+#define min(a, b) ((a) < (b) ? (a) : (b))
+#define min_t(type, a, b) min((type)(a), (type)(b))
 #define READ_ONCE(x) __atomic_load_n(&(x), __ATOMIC_SEQ_CST)
 #define WRITE_ONCE(x, v) __atomic_store_n(&(x), (v), __ATOMIC_SEQ_CST)
+#define smp_wmb() __atomic_thread_fence(__ATOMIC_RELEASE)
 #define mutex_lock(m) assert(!pthread_mutex_lock(m))
 #define mutex_unlock(m) assert(!pthread_mutex_unlock(m))
 #define pr_debug(...)                                                                              \
@@ -80,6 +85,7 @@ struct aw8624 {
 	unsigned int firmware_pending, rtp_file_num;
 	int ram_work, play_mode, ram_init, rtp_init;
 	u16 ram_wave_valid_mask;
+	u16 ram_wave_dur_ms[AW8624_MAX_RAM_WAVES];
 	bool shutting_down, suspended;
 	void *dev;
 };
@@ -367,6 +373,82 @@ static void test_ram_wave_mask(void)
 	assert(a.ram_wave_valid_mask ==
 	       ((1u << 0) | (1u << 3) | (1u << 5) | (1u << 6) | (1u << 9) |
 		(1u << 10)));
+	for (int i = 0; i < AW8624_MAX_RAM_WAVES; i++) {
+		if (a.ram_wave_valid_mask & (1u << i))
+			assert(a.ram_wave_dur_ms[i] == 1);
+		else
+			assert(a.ram_wave_dur_ms[i] == 0);
+	}
+	free(c);
+	cleanup(&a);
+}
+static void test_ram_wave_durations_24khz(void)
+{
+	struct aw8624 a;
+	/*
+	 * 9-descriptor AW8624 SRAM image at base 0x0800 (24 samples/ms):
+	 * eid 0: 240 samples (exact 10 ms)
+	 * eid 1: 1-byte placeholder (sa == ea -> invalid, 0 ms)
+	 * eid 2: 241 samples (ceiling -> 11 ms)
+	 * eid 3: 360 samples (exact 15 ms)
+	 * eid 4: 240 zero bytes (silent -> invalid, 0 ms)
+	 * eid 5: 25 samples (ceiling -> 2 ms)
+	 * eid 6: 874 samples (stock CLICK 36.42 ms -> ceiling 37 ms)
+	 * eid 7: 402 samples (stock POP / DOUBLE_CLICK pulse 16.75 ms -> 17 ms)
+	 * eid 8: out-of-bounds ea -> invalid, 0 ms
+	 */
+	const unsigned int hdr_bytes = 1 + 9 * 4;
+	const unsigned int lens[8] = {240, 1, 241, 360, 240, 25, 874, 402};
+	unsigned int payload_bytes = 0;
+
+	for (int i = 0; i < 8; i++)
+		payload_bytes += lens[i];
+	const size_t total = 4 + hdr_bytes + payload_bytes;
+	struct aw8624_container *c = calloc(1, sizeof(*c) + total);
+	u8 *sram;
+	unsigned int cur = 0x0800 + hdr_bytes;
+
+	assert(c);
+	setup(&a);
+	c->len = (int)total;
+	c->data[2] = 0x08;
+	c->data[3] = 0x00;
+	sram = c->data + 4;
+	sram[0] = 0x85;
+	for (int i = 0; i < 8; i++) {
+		unsigned int sa = cur;
+		unsigned int ea = cur + lens[i] - 1;
+		int off = 1 + i * 4;
+
+		sram[off] = sa >> 8;
+		sram[off + 1] = sa & 0xff;
+		sram[off + 2] = ea >> 8;
+		sram[off + 3] = ea & 0xff;
+		if (i != 1 && i != 4)
+			sram[sa - 0x0800 + lens[i] / 2] = 0x42;
+		cur += lens[i];
+	}
+	/* eid 8: intentionally out of bounds */
+	sram[1 + 8 * 4] = (cur >> 8) & 0xff;
+	sram[1 + 8 * 4 + 1] = cur & 0xff;
+	sram[1 + 8 * 4 + 2] = ((cur + 50) >> 8) & 0xff;
+	sram[1 + 8 * 4 + 3] = (cur + 50) & 0xff;
+
+	assert(aw8624_container_update(&a, c));
+	assert(a.ram_wave_valid_mask ==
+	       ((1u << 0) | (1u << 2) | (1u << 3) | (1u << 5) |
+		(1u << 6) | (1u << 7)));
+	assert(a.ram_wave_dur_ms[0] == 10);
+	assert(a.ram_wave_dur_ms[1] == 0);
+	assert(a.ram_wave_dur_ms[2] == 11);
+	assert(a.ram_wave_dur_ms[3] == 15);
+	assert(a.ram_wave_dur_ms[4] == 0);
+	assert(a.ram_wave_dur_ms[5] == 2);
+	assert(a.ram_wave_dur_ms[6] == 37);
+	assert(a.ram_wave_dur_ms[7] == 17);
+	assert(a.ram_wave_dur_ms[8] == 0);
+	for (int i = 9; i < AW8624_MAX_RAM_WAVES; i++)
+		assert(a.ram_wave_dur_ms[i] == 0);
 	free(c);
 	cleanup(&a);
 }
@@ -374,8 +456,9 @@ int main(void)
 {
 	test_firmware_paths();
 	test_ram_wave_mask();
+	test_ram_wave_durations_24khz();
 	test_shutdown_waits_for_child();
 	test_shutdown_blocks_new_child();
-	puts("AW8624 tests: firmware lifetime and suspend races passed");
+	puts("AW8624 tests: firmware lifetime, RAM duration parsing, and suspend races passed");
 	return 0;
 }

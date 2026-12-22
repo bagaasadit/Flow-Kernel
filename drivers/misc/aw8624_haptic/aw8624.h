@@ -38,10 +38,15 @@
 
 #define HAPTIC_MAX_TIMEOUT                  10000
 
-/* Avoid stalling new effects behind a long-running timer. */
-#define AW8624_MAX_EFFECT_WAIT_US           20000
 /* Fallback for a timed effect without a positive duration. */
 #define AW8624_DEFAULT_PLAYBACK_MS          50
+/* RAM playback runs at 24 kHz (24 samples/ms); WAIT ticks are 512 samples. */
+#define AW8624_RAM_SAMPLES_PER_MS           24U
+#define AW8624_RAM_DUR_MARGIN_MS            1U
+#define AW8624_RAM_DOUBLE_WAIT_MS           43U
+/* Fast initial standby poll (~2-3.5 ms), then 1 ms polls for ~300 ms total. */
+#define AW8624_STOP_FAST_POLLS              10U
+#define AW8624_STOP_MAX_POLLS               308U
 /* Retry only on a new fault/request; back off to roughly five minutes. */
 #define AW8624_RECOVER_INTERVAL_MS          5000
 #define AW8624_RECOVER_MAX_BACKOFF_SHIFT    6
@@ -50,7 +55,8 @@
 #define AW8624_VBAT_REFER                   4200
 #define AW8624_VBAT_MIN                     3000
 #define AW8624_VBAT_MAX                     4500
-#define AW8624_VBAT_CACHE_MS                5000
+#define AW8624_VBAT_CACHE_MS                60000
+#define AW8624_VBAT_REFRESH_DELAY_MS        1000
 /* VBAT conversion settles in a few milliseconds; poll it with a delay. */
 #define AW8624_VBAT_POLL_TRIES              100
 #define ENABLE_PIN_CONTROL
@@ -328,6 +334,7 @@ struct aw8624 {
 	struct work_struct recover_work;
 	struct delayed_work ram_work;
 	struct delayed_work stop_work;
+	struct delayed_work vbat_work;
 
 	struct fileops fileops;
 	struct ram ram;
@@ -367,10 +374,14 @@ struct aw8624 {
 	u8 applied_gain;
 	/* Input FF gain: 0 is muted, 0xffff is unity. */
 	u16 ff_gain;
-	/* Bitmask of non-empty RAM waveform indices parsed from firmware. */
+	/* Bitmask and 24 kHz durations (ms) of RAM waveforms parsed from firmware. */
 	u16 ram_wave_valid_mask;
+	u16 ram_wave_dur_ms[AW8624_MAX_RAM_WAVES];
 	/* Playback callbacks hold input_dev->event_lock while updating this. */
 	u32 play_generation;
+	/* Last generation started by vibrator_work (protected by aw8624->lock). */
+	u32 last_play_gen;
+	bool lra_trim_dirty;
 	ktime_t play_requested_at;
 	bool suspended;
 	bool misc_registered;

@@ -12,14 +12,29 @@ DRIVER = ROOT / "drivers/misc/aw8624_haptic/aw8624.c"
 DRV_DRIVER = ROOT / "drivers/misc/drv2624_haptic/drv2624.c"
 source = DRIVER.read_text()
 drv_source = DRV_DRIVER.read_text()
+if re.search(r"(?m)^\s*#\s*define\s+DEBUG\b", drv_source):
+    raise RuntimeError("drv2624.c must not define DEBUG (causes unconditional dmesg spam)")
 MOCKS = [(Path(__file__).with_name("mock.c"), source),
          (Path(__file__).with_name("lifetime.c"), source),
          (Path(__file__).with_name("files.c"), source),
          (Path(__file__).with_name("drv2624.c"), drv_source)]
 header = (ROOT / "drivers/misc/aw8624_haptic/aw8624.h").read_text()
-default_duration = re.search(r"(?m)^#define AW8624_DEFAULT_PLAYBACK_MS\s+\d+$", header)
-if not default_duration:
-    raise RuntimeError("cannot find fallback duration")
+def extract_define(header_source, name):
+    match = re.search(r"(?m)^#define\s+" + re.escape(name) + r"\s+\S+$", header_source)
+    if not match:
+        raise RuntimeError("cannot find " + name)
+    return match.group(0)
+
+default_duration = extract_define(header, "AW8624_DEFAULT_PLAYBACK_MS")
+header_defines = "\n".join(extract_define(header, name) for name in [
+    "AW8624_RAM_SAMPLES_PER_MS",
+    "AW8624_RAM_DUR_MARGIN_MS",
+    "AW8624_RAM_DOUBLE_WAIT_MS",
+    "AW8624_STOP_FAST_POLLS",
+    "AW8624_STOP_MAX_POLLS",
+    "AW8624_VBAT_CACHE_MS",
+    "AW8624_VBAT_REFRESH_DELAY_MS",
+])
 
 def extract(driver_source, name):
     pattern = r"(?m)^static [^\n]*\b" + re.escape(name) + r"\s*\([^;]*?\)\s*\{"
@@ -51,7 +66,8 @@ with tempfile.TemporaryDirectory(prefix="aw8624-test-") as temp:
         mock = re.sub(r"/\* EXTRACT ([a-zA-Z0-9_]+) \*/",
                       lambda m: extract(driver_source, m.group(1)), template.read_text())
         mock = mock.replace("/* EXTRACT_RTP_TABLE */", table.group(0))
-        mock = mock.replace("/* EXTRACT_PLAYBACK_DEFAULT */", default_duration.group(0))
+        mock = mock.replace("/* EXTRACT_PLAYBACK_DEFAULT */", default_duration)
+        mock = mock.replace("/* EXTRACT_HEADER_DEFINES */", header_defines)
         cfile, exe = Path(temp) / template.name, Path(temp) / template.stem
         cfile.write_text(mock)
         subprocess.run([os.environ.get("CC", "cc"), *flags, str(cfile), "-o", str(exe)], check=True)

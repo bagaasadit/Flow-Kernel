@@ -25,6 +25,7 @@ typedef int64_t ktime_t;
 typedef int atomic_t;
 #define READ_ONCE(x) __atomic_load_n(&(x), __ATOMIC_SEQ_CST)
 #define WRITE_ONCE(x, v) __atomic_store_n(&(x), (v), __ATOMIC_SEQ_CST)
+#define smp_rmb() __atomic_thread_fence(__ATOMIC_ACQUIRE)
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 #define min(a, b) ((a) < (b) ? (a) : (b))
 #define min_t(type, a, b) min((type)(a), (type)(b))
@@ -32,16 +33,27 @@ typedef int atomic_t;
 #define DIV_ROUND_CLOSEST(x, y) (((x) + ((y) / 2)) / (y))
 #define DIV_ROUND_UP_ULL(x, y) (((x) + (y) - 1) / (y))
 #define container_of(ptr, type, member) ((type *)((char *)(ptr) - offsetof(type, member)))
-#define spin_lock_irq(l) assert(pthread_mutex_lock(l) == 0)
-#define spin_unlock_irq(l) assert(pthread_mutex_unlock(l) == 0)
+static int event_lock_depth;
+#define spin_lock_irq(l)                                                                           \
+	do {                                                                                       \
+		assert(pthread_mutex_lock(l) == 0);                                                \
+		event_lock_depth++;                                                                \
+	} while (0)
+#define spin_unlock_irq(l)                                                                         \
+	do {                                                                                       \
+		event_lock_depth--;                                                                \
+		assert(pthread_mutex_unlock(l) == 0);                                              \
+	} while (0)
 #define spin_lock_irqsave(l, flags)                                                                \
 	do {                                                                                       \
 		(flags) = 0;                                                                       \
 		assert(pthread_mutex_lock(l) == 0);                                                \
+		event_lock_depth++;                                                                \
 	} while (0)
 #define spin_unlock_irqrestore(l, flags)                                                           \
 	do {                                                                                       \
 		(void)(flags);                                                                     \
+		event_lock_depth--;                                                                \
 		assert(pthread_mutex_unlock(l) == 0);                                              \
 	} while (0)
 #define mutex_lock(l) assert(pthread_mutex_lock(l) == 0)
@@ -74,6 +86,7 @@ typedef int atomic_t;
 #define AW8624_HAPTIC_RAM_VBAT_COMP_DISABLE 0
 #define AW8624_HAPTIC_RAM_VBAT_COMP_ENABLE 1
 /* EXTRACT_PLAYBACK_DEFAULT */
+/* EXTRACT_HEADER_DEFINES */
 #define AW8624_LIGHT_MAGNITUDE 0x3fff
 #define AW8624_MEDIUM_MAGNITUDE 0x5fff
 #define AW8624_STRONG_MAGNITUDE 0x7fff
@@ -87,7 +100,7 @@ typedef int atomic_t;
 #define AW8624_BIT_WAVSEQ2_WAIT (1 << 7)
 #define msecs_to_jiffies(ms) ((unsigned long)(ms))
 #define time_before(a, b) ((long)((a) - (b)) < 0)
-#define AW8624_MAX_EFFECT_WAIT_US 20000
+#define time_after_eq(a, b) ((long)((a) - (b)) >= 0)
 #define AW8624_RTP_EFFECT_BASE 20
 #define AW8624_RTP_FIRST_EFFECT_ID 21
 #define AW8624_FALLBACK_MAX_DELAY_MS 250
@@ -96,6 +109,8 @@ typedef int atomic_t;
 #define AW8624_HAPTIC_STANDBY_MODE 0
 #define AW8624_HAPTIC_RAM_MODE 1
 #define AW8624_HAPTIC_RTP_MODE 2
+#define AW8624_HAPTIC_CONT_MODE 4
+#define AW8624_HAPTIC_RAM_LOOP_MODE 5
 #define AW8624_HAPTIC_ACTIVATE_RAM_MODE 0
 #define AW8624_HAPTIC_ACTIVATE_CONT_MODE 1
 #define AW8624_HAPTIC_ACTIVATE_RTP_MODE 2
@@ -109,12 +124,23 @@ typedef int atomic_t;
 struct work_struct {
 	int queued;
 };
+struct delayed_work {
+	struct work_struct work;
+	int queued;
+	unsigned long delay;
+};
 struct hrtimer {
 	bool active;
 	s64 remaining_us;
 };
 struct ff_device {
 	int max_effects;
+};
+struct device {
+	void *drvdata;
+};
+struct device_attribute {
+	int dummy;
 };
 struct input_dev {
 	struct ff_device *ff;
@@ -156,17 +182,21 @@ struct aw8624 {
 	struct hrtimer timer, stop_timer, hap_disable_timer;
 	struct { struct hrtimer timer; struct work_struct work; } haptic_audio;
 	struct work_struct vibrator_work, rtp_work, gain_work, recover_work;
+	struct delayed_work vbat_work;
 	void *work_queue, *dev;
-	int effects_count, osc_cali_run, effect_type, effect_id, duration;
+	int effects_count, osc_cali_run, effect_type, effect_id, duration, test_val;
 	int activate_mode, state, play_mode, ulevel;
 	unsigned int rtp_file_num, rtp_cnt;
-	u32 play_generation;
+	u32 play_generation, last_play_gen;
+	bool lra_trim_dirty;
 	ktime_t play_requested_at;
 	u16 ff_gain;
 	u16 ram_wave_valid_mask;
+	u16 ram_wave_dur_ms[AW8624_MAX_RAM_WAVES];
 	u8 level, applied_gain, rtp_init, ram_init;
 	unsigned char ram_vbat_comp;
 	unsigned int vbat;
+	unsigned long vbat_updated_at;
 	bool suspended, shutting_down;
 	unsigned long recover_after;
 	atomic_t recover_attempts;
@@ -180,8 +210,15 @@ static int mock_copy_from_error, mock_copy_to_error, mock_wait_error;
 static int slept_us, start_count, stop_count, wavseq, written_gain;
 static int wavseq_slots[4], wavloop_slots[3];
 static unsigned int stop_active_reads, stop_reads, stop_sleeps;
+static unsigned int stop_fast_sleeps, stop_slow_sleeps;
 static int stop_read_error;
+static int upload_lra_calls, upload_lra_last_mode, upload_lra_error;
+static int get_vbat_calls, get_vbat_error, vbat_work_mod_calls, vbat_work_canceled;
+static unsigned int get_vbat_next;
+static unsigned long vbat_work_last_delay;
 static bool timer_fires_on_cancel, rearm_timer_on_cancel_work;
+static bool play_arrives_during_stop, preempt_during_repeat_start, stop_during_repeat_start;
+static int play_during_stop_slot, hrtimer_start_event_lock_depth;
 static int wake_active, relaxed, rtp_result, preload_streaming;
 static int fw_error, fw_delay_ms, fw_action, fail_vmalloc, fw_calls;
 static bool replace_before_request;
@@ -195,6 +232,20 @@ enum { FW_NONE, FW_STOP, FW_REPLACE, FW_SUSPEND };
 static void *input_get_drvdata(struct input_dev *d)
 {
 	return d->drvdata;
+}
+static void *dev_get_drvdata(struct device *d)
+{
+	return d->drvdata;
+}
+static int kstrtouint(const char *s, unsigned int base, unsigned int *res)
+{
+	char *end = NULL;
+	unsigned long val = strtoul(s, &end, (int)base);
+
+	if (end == s)
+		return -EINVAL;
+	*res = (unsigned int)val;
+	return 0;
 }
 static int copy_from_user(void *dst, const void *src, size_t n)
 {
@@ -217,6 +268,7 @@ static ktime_t ktime_set(s64 sec, unsigned long nsec)
 static void hrtimer_start(struct hrtimer *t, ktime_t expires, int mode)
 {
 	assert(mode == HRTIMER_MODE_REL);
+	hrtimer_start_event_lock_depth = event_lock_depth;
 	t->remaining_us = expires;
 	t->active = true;
 }
@@ -235,24 +287,35 @@ static s64 ktime_to_us(s64 k)
 static void usleep_range(s64 min, s64 max)
 {
 	assert(max >= min + 100);
-	if (min == 1000 && max == 1500)
+	if (min == 200 && max == 350) {
+		stop_fast_sleeps++;
 		stop_sleeps++;
-	else
+	} else if (min == 1000 && max == 1500) {
+		stop_slow_sleeps++;
+		stop_sleeps++;
+	} else {
 		slept_us = min;
+	}
 }
 static void msleep(unsigned int ms)
 {
 	assert(ms == 2);
 	stop_sleeps++;
 }
+static void play(int slot, int value);
 static int aw8624_i2c_read(struct aw8624 *a, unsigned char reg, unsigned char *value)
 {
-	(void)a;
 	assert(reg == AW8624_REG_GLB_STATE);
+	assert(event_lock_depth == 0);
 	stop_reads++;
+	if (play_arrives_during_stop) {
+		play_arrives_during_stop = false;
+		play(play_during_stop_slot, 1);
+	}
 	if (stop_read_error)
 		return stop_read_error;
 	*value = stop_reads <= stop_active_reads ? 1 : 0;
+	(void)a;
 	return 0;
 }
 static int hrtimer_cancel(struct hrtimer *t)
@@ -273,6 +336,23 @@ static void cancel_work_sync(struct work_struct *work)
 		rearm_timer_on_cancel_work = false;
 		fw_device->timer.active = true;
 	}
+}
+static bool mod_delayed_work(void *q, struct delayed_work *dw, unsigned long delay)
+{
+	(void)q;
+	dw->queued++;
+	dw->delay = delay;
+	vbat_work_mod_calls++;
+	vbat_work_last_delay = delay;
+	return true;
+}
+static bool cancel_delayed_work_sync(struct delayed_work *dw)
+{
+	bool was = dw->queued > 0;
+
+	dw->queued = 0;
+	vbat_work_canceled++;
+	return was;
 }
 static int mock_wait(int q, int condition)
 {
@@ -375,31 +455,46 @@ static void aw8624_haptic_set_repeat_wav_seq(struct aw8624 *a, int seq)
 }
 static void aw8624_haptic_play_repeat_seq(struct aw8624 *a, bool on)
 {
-	(void)a;
-	if (on)
+	if (on) {
+		a->play_mode = AW8624_HAPTIC_RAM_LOOP_MODE;
 		start_count++;
+		if (preempt_during_repeat_start) {
+			preempt_during_repeat_start = false;
+			a->play_generation++;
+		}
+		if (stop_during_repeat_start) {
+			stop_during_repeat_start = false;
+			WRITE_ONCE(a->state, 0);
+			a->play_generation++;
+		}
+	}
 }
 static void aw8624_haptic_start(struct aw8624 *a)
 {
 	(void)a;
 	start_count++;
 }
-static void aw8624_haptic_upload_lra(struct aw8624 *a, int mode)
+static int aw8624_haptic_upload_lra(struct aw8624 *a, int mode)
 {
-	(void)mode;
+	upload_lra_calls++;
+	upload_lra_last_mode = mode;
 	if (replace_before_request) {
 		replace_before_request = false;
 		a->play_generation++;
 	}
+	return upload_lra_error;
 }
-static void aw8624_haptic_ram_vbat_comp(struct aw8624 *a, bool on)
+static int aw8624_haptic_get_vbat(struct aw8624 *a)
 {
-	(void)a;
-	(void)on;
+	get_vbat_calls++;
+	if (get_vbat_error)
+		return get_vbat_error;
+	a->vbat = get_vbat_next ? get_vbat_next : 4050;
+	return 0;
 }
 static void aw8624_haptic_cont(struct aw8624 *a)
 {
-	(void)a;
+	a->play_mode = AW8624_HAPTIC_CONT_MODE;
 	start_count++;
 }
 static void aw8624_haptic_set_rtp_aei(struct aw8624 *a, bool on)
@@ -429,16 +524,21 @@ static void aw8624_haptic_set_gain(struct aw8624 *a, u8 gain)
 	written_gain = aw8624_haptic_set_level(a, gain);
 }
 /* EXTRACT aw8624_haptic_apply_vbat_comp */
+/* EXTRACT aw8624_vbat_work_routine */
+/* EXTRACT aw8624_haptic_ram_vbat_comp */
 /* EXTRACT aw8624_haptic_effect_strength */
 /* EXTRACT aw8624_pick_ram_wave */
 /* EXTRACT aw8624_resolve_ram_effect */
 /* EXTRACT aw8624_haptic_play_ram */
 /* EXTRACT aw8624_haptic_play_seq */
 /* EXTRACT aw8624_haptic_play_effect_seq */
+/* EXTRACT aw8624_next_play_gen */
 /* EXTRACT aw8624_haptics_upload_effect */
 /* EXTRACT aw8624_haptics_playback */
 /* EXTRACT aw8624_haptics_erase */
 /* EXTRACT aw8624_haptics_set_gain */
+/* EXTRACT aw8624_activate_test_store */
+/* EXTRACT aw8624_activate_store */
 /* EXTRACT aw8624_block_new_effects */
 /* EXTRACT aw8624_quiesce */
 /* EXTRACT aw8624_vibrator_work_routine */
@@ -483,11 +583,22 @@ static void setup(void)
 	mock_copy_from_error = mock_copy_to_error = mock_wait_error = 0;
 	slept_us = start_count = stop_count = written_gain = wake_active = relaxed = 0;
 	stop_active_reads = stop_reads = stop_sleeps = 0;
+	stop_fast_sleeps = stop_slow_sleeps = 0;
 	stop_read_error = 0;
+	upload_lra_calls = 0;
+	upload_lra_last_mode = -1;
+	upload_lra_error = 0;
+	get_vbat_calls = get_vbat_error = vbat_work_mod_calls = vbat_work_canceled = 0;
+	get_vbat_next = 0;
+	vbat_work_last_delay = 0;
 	jiffies = 0;
 	fw_error = fw_delay_ms = fw_action = fake_clock = rtp_result = preload_streaming =
 	    fail_vmalloc = fw_calls = 0;
 	replace_before_request = false;
+	play_arrives_during_stop = preempt_during_repeat_start = stop_during_repeat_start = false;
+	play_during_stop_slot = 0;
+	event_lock_depth = 0;
+	hrtimer_start_event_lock_depth = 0;
 	valid_fw.size = sizeof(fw_data);
 	wavseq = -1;
 	for (int i = 0; i < 4; i++)
@@ -526,13 +637,19 @@ static void test_stop_delay(void)
 	setup();
 	stop_active_reads = 2;
 	assert(aw8624_haptic_stop(&a) == 0);
-	assert(stop_reads == 3 && stop_sleeps == 2);
+	assert(stop_reads == 3 && stop_sleeps == 2 &&
+	       stop_fast_sleeps == 2 && stop_slow_sleeps == 0);
 	assert(a.play_mode == AW8624_HAPTIC_STANDBY_MODE);
 
-	stop_reads = stop_sleeps = 0;
+	stop_reads = stop_sleeps = stop_fast_sleeps = stop_slow_sleeps = 0;
 	stop_active_reads = 1000;
 	assert(aw8624_haptic_stop(&a) == -ETIMEDOUT);
-	assert(stop_reads == 300 && stop_sleeps == 299);
+	assert(stop_reads == AW8624_STOP_MAX_POLLS &&
+	       stop_fast_sleeps == AW8624_STOP_FAST_POLLS &&
+	       stop_slow_sleeps == AW8624_STOP_MAX_POLLS - 1 - AW8624_STOP_FAST_POLLS &&
+	       stop_sleeps == AW8624_STOP_MAX_POLLS - 1);
+	/* Preserve full ~300 ms minimum wait before declaring standby timeout. */
+	assert(stop_fast_sleeps * 200U + stop_slow_sleeps * 1000U == 299000U);
 	assert(a.play_mode == AW8624_HAPTIC_STANDBY_MODE);
 	/* A missed standby must ask for exactly one rebuild. */
 	assert(a.recover_work.queued == 1);
@@ -618,11 +735,13 @@ static void test_routing(void)
 	assert(upload(4, 1, 0x7fff, data) == -EFAULT);
 	mock_copy_to_error = 0;
 	assert(!memcmp(&before, &slots[4], sizeof(before)));
+	/* Active timer must never stall metadata-only effect uploads. */
 	a.timer.active = true;
 	a.timer.remaining_us = 5000000;
-	assert(upload(4, 0, 0x7fff, data) == 0 && slept_us == 20000);
+	slept_us = 0;
+	assert(upload(4, 0, 0x7fff, data) == 0 && slept_us == 0);
 	a.timer.remaining_us = 1234;
-	assert(upload(4, 0, 0x7fff, data) == 0 && slept_us == 1234);
+	assert(upload(4, 0, 0x7fff, data) == 0 && slept_us == 0);
 	a.exit_in_rtp_loop = 1;
 	mock_wait_error = -EINTR;
 	assert(upload(4, 0, 0x7fff, data) == -EINTR);
@@ -916,16 +1035,19 @@ static void test_quiesce(void)
 	a.haptic_audio.timer.active = true;
 	a.haptic_audio.work.queued = 1;
 	a.gain_work.queued = 1;
+	a.vbat_work.queued = 1;
+	a.last_play_gen = 9;
 	a.rtp_init = 1;
 	a.rtp_cnt = 10;
 	wake_active = 1;
 	rearm_timer_on_cancel_work = true;
 	aw8624_quiesce(&a);
-	assert(a.suspended && !a.state && !a.rtp_init && !a.rtp_cnt);
+	assert(a.suspended && !a.state && !a.rtp_init && !a.rtp_cnt && !a.last_play_gen);
 	assert(!a.exit_in_rtp_loop && !wake_active);
 	assert(!a.timer.active && !a.stop_timer.active && !a.hap_disable_timer.active);
 	assert(!a.haptic_audio.timer.active && !a.haptic_audio.work.queued);
-	assert(!a.rtp_work.queued && !a.gain_work.queued);
+	assert(!a.rtp_work.queued && !a.gain_work.queued && !a.vbat_work.queued &&
+	       vbat_work_canceled == 1);
 	assert(upload(3, 85, AW8624_STRONG_MAGNITUDE, data) == -EBUSY);
 	play(3, 1);
 	assert(!a.state && !a.rtp_work.queued);
@@ -983,16 +1105,337 @@ static void test_constant_and_stale_stop(void)
 	cleanup();
 }
 
+static void test_ram_durations(void)
+{
+	s16 data[3];
+
+	setup();
+	assert(AW8624_RAM_DUR_MARGIN_MS == 1U);
+	assert(AW8624_RAM_DOUBLE_WAIT_MS == 43U);
+	/*
+	 * DTBO reports 40 ms for CLICK/DOUBLE_CLICK/TICK; verify realistic
+	 * stock SRAM durations (24 kHz) report exact tight timings and keep
+	 * stock CLICK (37 ms wave -> 38 ms) strictly below DTBO 40 ms.
+	 */
+	pre[0].play_rate_us = 40000;
+	pre[1].play_rate_us = 40000;
+	pre[2].play_rate_us = 40000;
+	pre[7].play_rate_us = 25000;
+	a.ram_wave_valid_mask =
+		(1u << 0) | (1u << 3) | (1u << 5) | (1u << 6) |
+		(1u << 8) | (1u << 9) | (1u << 10);
+	a.ram_wave_dur_ms[0] = 37; /* CLICK: 874 samples / 24 = 36.42 ms -> 37 ms */
+	a.ram_wave_dur_ms[3] = 23; /* THUD */
+	a.ram_wave_dur_ms[5] = 31; /* HEAVY_CLICK */
+	a.ram_wave_dur_ms[6] = 20; /* TICK (remapped from empty slot 2) */
+	a.ram_wave_dur_ms[9] = 17; /* POP / DOUBLE_CLICK pulse */
+
+	/* Direct RAM CLICK (eid 0): 37 ms + 1 ms margin = 38 ms (< 40 ms DTBO). */
+	assert(upload(0, 0, AW8624_STRONG_MAGNITUDE, data) == 0);
+	assert(data[1] == 0 && data[2] == 38 && data[2] < 40);
+
+	/* Empty SRAM TICK (eid 2 -> resolved wave 6): 20 ms + 1 ms = 21 ms. */
+	assert(upload(0, 2, AW8624_LIGHT_MAGNITUDE, data) == 0);
+	assert(data[1] == 0 && data[2] == 21);
+
+	/* THUD (eid 3 -> wave 3): 23 ms + 1 ms = 24 ms. */
+	assert(upload(0, 3, AW8624_MEDIUM_MAGNITUDE, data) == 0);
+	assert(data[1] == 0 && data[2] == 24);
+
+	/* Empty SRAM POP (eid 4 -> resolved wave 9): 17 ms + 1 ms = 18 ms. */
+	assert(upload(0, 4, AW8624_MEDIUM_MAGNITUDE, data) == 0);
+	assert(data[1] == 0 && data[2] == 18);
+
+	/* HEAVY_CLICK (eid 5 -> wave 5): 31 ms + 1 ms = 32 ms. */
+	assert(upload(0, 5, AW8624_STRONG_MAGNITUDE, data) == 0);
+	assert(data[1] == 0 && data[2] == 32);
+
+	/* Synthesized DOUBLE_CLICK (eid 1 -> wave 9 + 43 ms WAIT + wave 9 + 1 ms = 78 ms). */
+	assert(upload(0, 1, AW8624_MEDIUM_MAGNITUDE, data) == 0);
+	assert(data[1] == 0 && data[2] == 78);
+
+	/* Second DOUBLE_CLICK alias (eid 7) also gets full wait + 2x pulse = 78 ms. */
+	assert(upload(0, 7, AW8624_LIGHT_MAGNITUDE, data) == 0);
+	assert(data[1] == 0 && data[2] == 78);
+
+	/* Shorter custom SRAM waves also honor the exact 1 ms margin. */
+	a.ram_wave_dur_ms[0] = 12;
+	a.ram_wave_dur_ms[6] = 8;
+	a.ram_wave_dur_ms[9] = 10;
+	assert(upload(0, 0, AW8624_STRONG_MAGNITUDE, data) == 0);
+	assert(data[1] == 0 && data[2] == 13);
+	assert(upload(0, 2, AW8624_LIGHT_MAGNITUDE, data) == 0);
+	assert(data[1] == 0 && data[2] == 9);
+	assert(upload(0, 1, AW8624_MEDIUM_MAGNITUDE, data) == 0);
+	assert(data[1] == 0 && data[2] == 64);
+
+	/* When SRAM durations are not yet loaded (0), fall back to DTBO play_rate_us. */
+	memset(a.ram_wave_dur_ms, 0, sizeof(a.ram_wave_dur_ms));
+	assert(upload(0, 0, AW8624_STRONG_MAGNITUDE, data) == 0);
+	assert(data[1] == 0 && data[2] == 40);
+	assert(upload(0, 1, AW8624_MEDIUM_MAGNITUDE, data) == 0);
+	assert(data[1] == 0 && data[2] == 85);
+	/* Sub-millisecond DT play_rate_us must never report 0 ms to HAL. */
+	pre[0].play_rate_us = 500;
+	assert(upload(0, 0, AW8624_STRONG_MAGNITUDE, data) == 0);
+	assert(data[1] == 0 && data[2] == 25);
+	cleanup();
+}
+
+static void *upload_while_locked_worker(void *arg)
+{
+	struct ff_effect c = {
+		.type = FF_CONSTANT,
+		.id = 5,
+		.replay.length = 18,
+		.u.constant.level = 0x1000,
+	};
+	s16 data[3];
+
+	(void)arg;
+	assert(upload(3, 0, AW8624_MEDIUM_MAGNITUDE, data) == 0);
+	assert(data[1] == 0 && data[2] == 13);
+	assert(aw8624_haptics_upload_effect(&input, &c, NULL) == 0);
+	return NULL;
+}
+
+static void test_nonblocking_upload_under_lock(void)
+{
+	pthread_t uploader;
+
+	setup();
+	a.ram_wave_valid_mask = 1u << 0;
+	a.ram_wave_dur_ms[0] = 12;
+	a.timer.active = true;
+	a.timer.remaining_us = 15000;
+	/* Hold aw8624->lock to simulate an in-flight I2C worker; upload must not stall. */
+	assert(!pthread_mutex_lock(&a.lock));
+	assert(!pthread_create(&uploader, NULL, upload_while_locked_worker, NULL));
+	assert(!pthread_join(uploader, NULL));
+	assert(!pthread_mutex_unlock(&a.lock));
+	assert(slept_us == 0);
+	assert(slots[3].effect_type == FF_PERIODIC && slots[3].effect_id == 0 &&
+	       slots[3].vmax_mv == AW8624_MEDIUM_MAGNITUDE);
+	assert(slots[5].effect_type == FF_CONSTANT && slots[5].duration == 18 &&
+	       slots[5].vmax_mv == AW8624_STRONG_MAGNITUDE);
+	cleanup();
+}
+
+static void test_fast_path_and_rapid_transitions(void)
+{
+	struct ff_effect c = {
+		.type = FF_CONSTANT,
+		.id = 4,
+		.replay.length = 22,
+		.u.constant.level = 0x3fff,
+	};
+	s16 data[3];
+
+	setup();
+	/* Starting from standby skips redundant stop and TRIM_LRA writes. */
+	assert(upload(0, 0, AW8624_STRONG_MAGNITUDE, data) == 0);
+	assert(upload(1, 5, AW8624_MEDIUM_MAGNITUDE, data) == 0);
+	assert(upload(2, 85, AW8624_STRONG_MAGNITUDE, data) == 0);
+	assert(aw8624_haptics_upload_effect(&input, &c, NULL) == 0);
+	a.play_mode = AW8624_HAPTIC_STANDBY_MODE;
+	a.lra_trim_dirty = false;
+	play(0, 1);
+	aw8624_vibrator_work_routine(&a.vibrator_work);
+	assert(start_count == 1 && stop_reads == 0 && upload_lra_calls == 0);
+	assert(a.play_mode == AW8624_HAPTIC_RAM_MODE);
+
+	/* Stopping active RAM calls stop once, skips TRIM_LRA; duplicate stop is a no-op. */
+	play(0, 0);
+	aw8624_vibrator_work_routine(&a.vibrator_work);
+	assert(stop_reads == 1 && upload_lra_calls == 0 &&
+	       a.play_mode == AW8624_HAPTIC_STANDBY_MODE);
+	play(0, 0);
+	aw8624_vibrator_work_routine(&a.vibrator_work);
+	assert(stop_reads == 1 && upload_lra_calls == 0);
+
+	/* RTP marks TRIM_LRA dirty; I2C failure preserves dirty flag until write succeeds. */
+	play(2, 1);
+	aw8624_rtp_work_routine(&a.rtp_work);
+	assert(a.lra_trim_dirty && upload_lra_calls == 1 &&
+	       upload_lra_last_mode == OSC_CALI);
+	upload_lra_error = -EIO;
+	play(0, 1);
+	aw8624_vibrator_work_routine(&a.vibrator_work);
+	assert(a.lra_trim_dirty && upload_lra_calls == 2 &&
+	       upload_lra_last_mode == F0_CALI);
+	upload_lra_error = 0;
+	play(1, 1);
+	aw8624_vibrator_work_routine(&a.vibrator_work);
+	assert(!a.lra_trim_dirty && upload_lra_calls == 3 &&
+	       upload_lra_last_mode == F0_CALI);
+	play(0, 1);
+	aw8624_vibrator_work_routine(&a.vibrator_work);
+	assert(upload_lra_calls == 3);
+
+	/* Missing-RTP fallback restores F0_CALI before playing RAM click. */
+	play(2, 1);
+	fw_error = -ENOENT;
+	fw_delay_ms = 10;
+	aw8624_rtp_work_routine(&a.rtp_work);
+	assert(!a.lra_trim_dirty && upload_lra_last_mode == F0_CALI);
+	fw_error = 0;
+	fw_delay_ms = 0;
+
+	/*
+	 * Rapid val=0 -> val=1 arriving mid-stop: first worker starts slot 1,
+	 * second queued worker for the same play_generation must NOT double-fire.
+	 */
+	start_count = 0;
+	stop_reads = 0;
+	play(0, 0);
+	play_arrives_during_stop = true;
+	play_during_stop_slot = 1;
+	aw8624_vibrator_work_routine(&a.vibrator_work);
+	assert(start_count == 1 && stop_reads == 1 && a.effect_id == 5);
+	/* Simulate the re-queued worker firing immediately after. */
+	aw8624_vibrator_work_routine(&a.vibrator_work);
+	assert(start_count == 1 && stop_reads == 1);
+
+	/*
+	 * Sysfs activate_store & activate_test_store after FF playback must
+	 * advance play_generation so deduplication never drops sysfs plays.
+	 */
+	struct device sysdev = { .drvdata = &a };
+	struct device_attribute sysattr = { 0 };
+
+	assert(a.play_generation > 0 && a.last_play_gen == a.play_generation);
+	start_count = 0;
+	assert(aw8624_activate_store(&sysdev, &sysattr, "1", 1) == 1);
+	assert(a.play_generation != a.last_play_gen);
+	aw8624_vibrator_work_routine(&a.vibrator_work);
+	assert(start_count == 1 && a.last_play_gen == a.play_generation);
+
+	start_count = 0;
+	a.timer.active = false;
+	assert(aw8624_activate_test_store(&sysdev, &sysattr, "35", 2) == 2);
+	assert(a.play_generation != a.last_play_gen);
+	aw8624_vibrator_work_routine(&a.vibrator_work);
+	assert(start_count == 1 && a.timer.active && a.timer.remaining_us == 35000);
+
+	/*
+	 * Timed FF_CONSTANT preempted mid-start by a newer play_generation must
+	 * not arm a stale hrtimer; if stopped mid-start, stop runs outside event_lock.
+	 */
+	a.timer.active = false;
+	play(4, 1);
+	preempt_during_repeat_start = true;
+	aw8624_vibrator_work_routine(&a.vibrator_work);
+	assert(!a.timer.active && a.play_mode == AW8624_HAPTIC_RAM_LOOP_MODE);
+
+	a.timer.active = false;
+	stop_reads = 0;
+	play(4, 1);
+	stop_during_repeat_start = true;
+	aw8624_vibrator_work_routine(&a.vibrator_work);
+	assert(!a.timer.active && stop_reads >= 1 &&
+	       a.play_mode == AW8624_HAPTIC_STANDBY_MODE && a.last_play_gen == 0);
+
+	/* Normal FF_CONSTANT arms timer under event_lock; timer expiry stops cleanly. */
+	hrtimer_start_event_lock_depth = 0;
+	play(4, 1);
+	aw8624_vibrator_work_routine(&a.vibrator_work);
+	assert(a.timer.active && hrtimer_start_event_lock_depth == 1 &&
+	       a.timer.remaining_us == 22000 && a.last_play_gen == a.play_generation);
+	a.state = 0; /* Simulates aw8624_vibrator_timer_func() without incrementing play_generation. */
+	stop_reads = 0;
+	aw8624_vibrator_work_routine(&a.vibrator_work);
+	assert(stop_reads == 1 && a.play_mode == AW8624_HAPTIC_STANDBY_MODE &&
+	       a.last_play_gen == 0);
+
+	/* play_generation wraparound skips 0 sentinel in both playback & block_new_effects. */
+	a.play_generation = UINT_MAX;
+	play(0, 1);
+	assert(a.play_generation == 1);
+	a.play_generation = UINT_MAX;
+	aw8624_block_new_effects(&a);
+	assert(a.play_generation == 1);
+	cleanup();
+}
+
+static void test_vbat_async_cache(void)
+{
+	setup();
+	assert(AW8624_VBAT_CACHE_MS == 60000);
+	assert(AW8624_VBAT_REFRESH_DELAY_MS >= 1000);
+	a.ram_vbat_comp = AW8624_HAPTIC_RAM_VBAT_COMP_ENABLE;
+	a.vbat = 4100;
+	a.vbat_updated_at = 0;
+
+	/* Fresh cache (< 60 s): zero ADC polls and zero deferred work. */
+	jiffies = 0;
+	aw8624_haptic_ram_vbat_comp(&a, true);
+	jiffies = AW8624_VBAT_CACHE_MS - 1;
+	aw8624_haptic_ram_vbat_comp(&a, true);
+	assert(get_vbat_calls == 0 && vbat_work_mod_calls == 0);
+
+	/* Stale cache (>= 60 s): defer to vbat_work instead of blocking typing. */
+	jiffies = AW8624_VBAT_CACHE_MS;
+	aw8624_haptic_ram_vbat_comp(&a, true);
+	assert(get_vbat_calls == 0 && vbat_work_mod_calls == 1 &&
+	       vbat_work_last_delay == AW8624_VBAT_REFRESH_DELAY_MS);
+
+	/* vbat_work skips while playing, active mode, or suspended. */
+	a.state = 1;
+	a.play_mode = AW8624_HAPTIC_STANDBY_MODE;
+	aw8624_vbat_work_routine(&a.vbat_work.work);
+	assert(get_vbat_calls == 0);
+
+	a.state = 0;
+	a.play_mode = AW8624_HAPTIC_RAM_MODE;
+	aw8624_vbat_work_routine(&a.vbat_work.work);
+	assert(get_vbat_calls == 0);
+
+	a.play_mode = AW8624_HAPTIC_STANDBY_MODE;
+	a.suspended = true;
+	aw8624_vbat_work_routine(&a.vbat_work.work);
+	assert(get_vbat_calls == 0);
+	a.suspended = false;
+
+	/* Transient I2C error inside vbat_work must NOT advance vbat_updated_at. */
+	get_vbat_error = -EIO;
+	jiffies = AW8624_VBAT_CACHE_MS + 500;
+	aw8624_vbat_work_routine(&a.vbat_work.work);
+	assert(get_vbat_calls == 1 && a.vbat == 4100 && a.vbat_updated_at == 0);
+	get_vbat_error = 0;
+
+	/* Idle standby: vbat_work refreshes vbat and updates cache timestamp. */
+	get_vbat_next = 3850;
+	jiffies = AW8624_VBAT_CACHE_MS + 1000;
+	aw8624_vbat_work_routine(&a.vbat_work.work);
+	assert(get_vbat_calls == 2 && a.vbat == 3850 &&
+	       a.vbat_updated_at == AW8624_VBAT_CACHE_MS + 1000);
+
+	/* Subsequent plays within 60 s do not reschedule vbat_work. */
+	jiffies = a.vbat_updated_at + AW8624_VBAT_CACHE_MS - 1;
+	aw8624_haptic_ram_vbat_comp(&a, true);
+	assert(vbat_work_mod_calls == 1);
+
+	/* Uninitialized vbat (0) also defers instead of blocking playback. */
+	a.vbat = 0;
+	aw8624_haptic_ram_vbat_comp(&a, true);
+	assert(get_vbat_calls == 2 && vbat_work_mod_calls == 2);
+	cleanup();
+}
+
 int main(void)
 {
 	test_stop_delay();
 	test_routing();
 	test_gain_and_slots();
 	test_ram_gain();
+	test_ram_durations();
+	test_nonblocking_upload_under_lock();
+	test_fast_path_and_rapid_transitions();
+	test_vbat_async_cache();
 	test_timed_playback();
 	test_firmware_worker();
 	test_quiesce();
 	test_constant_and_stale_stop();
-	puts("AW8624 extracted-code tests: routing, slots, gain, timer and RTP fallback passed");
+	puts("AW8624 extracted-code tests: routing, slots, gain, timer, fast-path, durations, vbat and RTP fallback passed");
 	return 0;
 }

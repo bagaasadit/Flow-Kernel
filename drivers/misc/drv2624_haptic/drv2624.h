@@ -321,11 +321,15 @@ struct drv2624_data {
 	struct timed_output_dev to_dev;
 
 #endif				/*  */
-	struct work_struct upload_periodic_work;
 	struct work_struct haptics_playback_work;
 	struct work_struct haptics_set_gain_work;
 	struct workqueue_struct *work_queue;
 	u16 ff_gain;
+	bool mbPlayRequested;
+	/* Playback callbacks hold input_dev->event_lock while updating this. */
+	u32 play_generation;
+	/* Last generation started by haptics_playback_work (under lock). */
+	u32 last_play_gen;
 #ifdef DRV_BOOT_CALIB
 #define DELAY_BOOT_CALIB
 #ifdef DELAY_BOOT_CALIB

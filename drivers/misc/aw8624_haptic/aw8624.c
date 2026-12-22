@@ -416,7 +416,8 @@ static int aw8624_rtp_update(struct aw8624 *aw8624)
 }
 
 static u16 aw8624_ram_wave_mask(const struct aw8624 *aw8624,
-				const struct aw8624_container *cont)
+				const struct aw8624_container *cont,
+				u16 dur_ms[AW8624_MAX_RAM_WAVES])
 {
 	const unsigned char *sram;
 	unsigned int shift = aw8624->ram.ram_shift;
@@ -424,7 +425,10 @@ static u16 aw8624_ram_wave_mask(const struct aw8624 *aw8624,
 	unsigned int sram_len, sa0, hdr_bytes, num_waves, eid, k;
 	u16 mask = 0;
 
-	if (!cont || cont->len <= shift + 5)
+	if (dur_ms)
+		memset(dur_ms, 0, sizeof(u16) * AW8624_MAX_RAM_WAVES);
+
+	if (!cont || cont->len <= 0 || (unsigned int)cont->len <= shift + 5)
 		return 0;
 
 	sram = cont->data + shift;
@@ -455,6 +459,13 @@ static u16 aw8624_ram_wave_mask(const struct aw8624 *aw8624,
 		for (k = sa - base; k <= ea - base; k++) {
 			if (sram[k]) {
 				mask |= (u16)(1U << eid);
+				if (dur_ms) {
+					u32 samples = (ea - sa) + 1U;
+					u32 ms = DIV_ROUND_UP(samples,
+							      AW8624_RAM_SAMPLES_PER_MS);
+
+					dur_ms[eid] = (u16)min_t(u32, ms, 0xffffU);
+				}
 				break;
 			}
 		}
@@ -468,6 +479,8 @@ static bool aw8624_container_update(struct aw8624 *aw8624,
 {
 	int i = 0;
 	unsigned int shift = 0;
+	u16 wave_dur_ms[AW8624_MAX_RAM_WAVES];
+	u16 wave_mask;
 
 	pr_debug("%s enter\n", __func__);
 
@@ -518,8 +531,12 @@ static bool aw8624_container_update(struct aw8624 *aw8624,
 			 aw8624_cont->data[0 + shift]);
 	aw8624_i2c_write(aw8624, AW8624_REG_RAMADDRL,
 			 aw8624_cont->data[1 + shift]);
-	WRITE_ONCE(aw8624->ram_wave_valid_mask,
-		   aw8624_ram_wave_mask(aw8624, aw8624_cont));
+	wave_mask = aw8624_ram_wave_mask(aw8624, aw8624_cont, wave_dur_ms);
+	for (i = 0; i < AW8624_MAX_RAM_WAVES; i++)
+		WRITE_ONCE(aw8624->ram_wave_dur_ms[i], wave_dur_ms[i]);
+	/* Publish durations before the valid bitmask becomes visible to upload(). */
+	smp_wmb();
+	WRITE_ONCE(aw8624->ram_wave_valid_mask, wave_mask);
 	shift = aw8624->ram.ram_shift;
 	for (i = shift; i < aw8624_cont->len; i++) {
 		aw8624_i2c_write(aw8624, AW8624_REG_RAMDATA,
@@ -736,7 +753,7 @@ static int aw8624_haptic_stop_delay(struct aw8624 *aw8624)
 	unsigned int cnt;
 	int ret;
 
-	for (cnt = 0; cnt < 300; cnt++) {
+	for (cnt = 0; cnt < AW8624_STOP_MAX_POLLS; cnt++) {
 		ret = aw8624_i2c_read(aw8624, AW8624_REG_GLB_STATE, &reg_val);
 		if (ret < 0)
 			return ret;
@@ -745,7 +762,9 @@ static int aw8624_haptic_stop_delay(struct aw8624 *aw8624)
 
 		pr_debug("%s wait for standby, reg glb_state=0x%02x\n",
 			 __func__, reg_val);
-		if (cnt < 299)
+		if (cnt < AW8624_STOP_FAST_POLLS)
+			usleep_range(200, 350);
+		else if (cnt < AW8624_STOP_MAX_POLLS - 1)
 			usleep_range(1000, 1500);
 	}
 	pr_err("%s do not enter standby automatically\n", __func__);
@@ -1194,6 +1213,25 @@ out:
 	return ret;
 }
 
+static void aw8624_vbat_work_routine(struct work_struct *work)
+{
+	struct aw8624 *aw8624 =
+	    container_of(work, struct aw8624, vbat_work.work);
+
+	mutex_lock(&aw8624->lock);
+	if (READ_ONCE(aw8624->suspended) ||
+	    READ_ONCE(aw8624->shutting_down) ||
+	    READ_ONCE(aw8624->state) ||
+	    aw8624->play_mode != AW8624_HAPTIC_STANDBY_MODE ||
+	    aw8624->ram_vbat_comp != AW8624_HAPTIC_RAM_VBAT_COMP_ENABLE) {
+		mutex_unlock(&aw8624->lock);
+		return;
+	}
+	if (aw8624_haptic_get_vbat(aw8624) == 0 && aw8624->vbat)
+		aw8624->vbat_updated_at = jiffies;
+	mutex_unlock(&aw8624->lock);
+}
+
 static int aw8624_haptic_ram_vbat_comp(struct aw8624 *aw8624, bool flag)
 {
 	unsigned long now = jiffies;
@@ -1205,8 +1243,17 @@ static int aw8624_haptic_ram_vbat_comp(struct aw8624 *aw8624, bool flag)
 	if (!aw8624->vbat ||
 	    time_after_eq(now, aw8624->vbat_updated_at +
 			       msecs_to_jiffies(AW8624_VBAT_CACHE_MS))) {
-		if (aw8624_haptic_get_vbat(aw8624) == 0 && aw8624->vbat)
-			aw8624->vbat_updated_at = now;
+		/*
+		 * Never block an active typing/haptic play with synchronous
+		 * ADC polling; defer the refresh until the actuator is idle.
+		 */
+		if (aw8624->work_queue &&
+		    !READ_ONCE(aw8624->suspended) &&
+		    !READ_ONCE(aw8624->shutting_down))
+			mod_delayed_work(aw8624->work_queue,
+					 &aw8624->vbat_work,
+					 msecs_to_jiffies(
+					  AW8624_VBAT_REFRESH_DELAY_MS));
 	}
 
 	return 0;
@@ -1497,25 +1544,22 @@ static int aw8624_haptic_play_effect_seq(struct aw8624 *aw8624,
 				      magnitude);
 }
 
-static void aw8624_haptic_upload_lra(struct aw8624 *aw8624, unsigned char flag)
+static int aw8624_haptic_upload_lra(struct aw8624 *aw8624, unsigned char flag)
 {
 	switch (flag) {
 	case NORMAL_CALI:
 		VIB_DEBUG("set normal value");
-		aw8624_i2c_write(aw8624, AW8624_REG_TRIM_LRA,0x00);
-		break;
+		return aw8624_i2c_write(aw8624, AW8624_REG_TRIM_LRA, 0x00);
 	case F0_CALI:
 		VIB_DEBUG("f0_cali_lra=%d", aw8624->f0_calib_data);
-		aw8624_i2c_write(aw8624, AW8624_REG_TRIM_LRA,
-				 (char)aw8624->f0_calib_data);
-		break;
+		return aw8624_i2c_write(aw8624, AW8624_REG_TRIM_LRA,
+					(char)aw8624->f0_calib_data);
 	case OSC_CALI:
 		VIB_DEBUG("rtp_cali_lra=%d", aw8624->lra_calib_data);
-		aw8624_i2c_write(aw8624, AW8624_REG_TRIM_LRA,
-				 (char)aw8624->lra_calib_data);
-		break;
+		return aw8624_i2c_write(aw8624, AW8624_REG_TRIM_LRA,
+					(char)aw8624->lra_calib_data);
 	default:
-		break;
+		return 0;
 	}
 }
 
@@ -1604,6 +1648,7 @@ static int aw8624_rtp_trim_lra_calibration(struct aw8624 *aw8624)
 		aw8624->lra_calib_data = lra_rtim_code;
 		aw8624_i2c_write(aw8624, AW8624_REG_TRIM_LRA,
 				 (char)lra_rtim_code);
+		WRITE_ONCE(aw8624->lra_trim_dirty, true);
 	}
 	return 0;
 }
@@ -1756,6 +1801,7 @@ static void aw8624_rtp_work_routine(struct work_struct *work)
 	pr_debug("%s enter\n", __func__);
 	mutex_lock(&aw8624->lock);
 	aw8624_haptic_upload_lra(aw8624, OSC_CALI);
+	WRITE_ONCE(aw8624->lra_trim_dirty, true);
 	atomic_set(&aw8624->exit_in_rtp_loop, 1);
 	aw8624_haptic_set_rtp_aei(aw8624, false);
 	aw8624_interrupt_clear(aw8624);
@@ -1781,6 +1827,7 @@ static void aw8624_rtp_work_routine(struct work_struct *work)
 		goto out;
 	}
 	aw8624_haptic_stop(aw8624);
+	aw8624->last_play_gen = 0;
 	atomic_set(&aw8624->exit_in_rtp_loop, 0);
 	wake_up_interruptible(&aw8624->stop_wait_q);
 
@@ -1823,8 +1870,12 @@ static void aw8624_rtp_work_routine(struct work_struct *work)
 		if (ktime_ms_delta(ktime_get(), play_requested_at) <=
 		    AW8624_FALLBACK_MAX_DELAY_MS &&
 		    READ_ONCE(aw8624->state) && !READ_ONCE(aw8624->suspended) &&
-		    READ_ONCE(aw8624->play_generation) == generation)
+		    READ_ONCE(aw8624->play_generation) == generation) {
+			if (READ_ONCE(aw8624->lra_trim_dirty) &&
+			    aw8624_haptic_upload_lra(aw8624, F0_CALI) >= 0)
+				WRITE_ONCE(aw8624->lra_trim_dirty, false);
 			aw8624_haptic_play_ram(aw8624, 0, magnitude);
+		}
 		goto relax;
 	}
 	if (!rtp_file->size || rtp_file->size > INT_MAX - sizeof(*rtp)) {
@@ -2164,8 +2215,11 @@ static int aw8624_haptic_f0_calibration(struct aw8624 *aw8624)
 	aw8624->f0_cali_flag = AW8624_HAPTIC_CALI_F0;
 
 	aw8624_i2c_write(aw8624, AW8624_REG_TRIM_LRA, 0x00);
+	WRITE_ONCE(aw8624->lra_trim_dirty, true);
 	if (aw8624_haptic_get_f0(aw8624)) {
 		pr_err("%s get f0 error, user defafult f0\n", __func__);
+		if (aw8624_haptic_upload_lra(aw8624, F0_CALI) >= 0)
+			WRITE_ONCE(aw8624->lra_trim_dirty, false);
 	} else {
 		/* max and min limit */
 
@@ -2224,8 +2278,9 @@ static int aw8624_haptic_f0_calibration(struct aw8624 *aw8624)
 		VIB_DEBUG("f0_cali_lra=%d", (int)f0_cali_lra);
 		pr_debug("aw8624->f0_calib_data=%d", aw8624->f0_calib_data); //2020-0325-HH add log
 		/* update cali step */
-		aw8624_i2c_write(aw8624, AW8624_REG_TRIM_LRA,
-				 (char)f0_cali_lra);
+		if (aw8624_i2c_write(aw8624, AW8624_REG_TRIM_LRA,
+				     (char)f0_cali_lra) >= 0)
+			WRITE_ONCE(aw8624->lra_trim_dirty, false);
 		aw8624_i2c_read(aw8624, AW8624_REG_TRIM_LRA, &reg_val);
 		pr_debug("%s final trim_lra=0x%02x\n", __func__, reg_val);
 	}
@@ -2442,6 +2497,8 @@ static int aw8624_haptic_chip_init(struct aw8624 *aw8624)
 	aw8624->ulevel = 128;
 	aw8624->level = AW8624_GAIN_FULL;
 	aw8624->osc_cali_run = 0;
+	aw8624->last_play_gen = 0;
+	WRITE_ONCE(aw8624->lra_trim_dirty, true);
 	ret = aw8624_i2c_read(aw8624, AW8624_REG_WAVSEQ1, &reg_val);
 	aw8624->index = reg_val & 0x7F;
 	ret = aw8624_i2c_read(aw8624, AW8624_REG_DATDBG, &reg_val);
@@ -2584,6 +2641,16 @@ static enum hrtimer_restart aw8624_vibrator_timer_func(struct hrtimer *timer)
 	return HRTIMER_NORESTART;
 }
 
+/* Caller holds input_dev->event_lock.  Zero is reserved as "none played". */
+static u32 aw8624_next_play_gen(struct aw8624 *aw8624)
+{
+	u32 next = aw8624->play_generation == UINT_MAX ?
+		   1U : aw8624->play_generation + 1U;
+
+	WRITE_ONCE(aw8624->play_generation, next);
+	return next;
+}
+
 static void aw8624_vibrator_work_routine(struct work_struct *work)
 {
 	struct aw8624 *aw8624 =
@@ -2594,6 +2661,7 @@ static void aw8624_vibrator_work_routine(struct work_struct *work)
 	unsigned char activate_mode;
 	int duration, effect_id;
 	u16 magnitude;
+	u32 generation;
 
 	VIB_FUNC_ENTER();
 	mutex_lock(&aw8624->lock);
@@ -2601,15 +2669,24 @@ static void aw8624_vibrator_work_routine(struct work_struct *work)
 	state = READ_ONCE(aw8624->state);
 	activate_mode = aw8624->activate_mode;
 	duration = aw8624->duration;
+	generation = READ_ONCE(aw8624->play_generation);
 	spin_unlock_irqrestore(&aw8624->input_dev->event_lock, flags);
 	VIB_DEBUG("state=%d activate_mode=%d duration=%d", state,
 		  activate_mode, duration);
-	if (state && !READ_ONCE(aw8624->suspended) &&
-	    activate_mode == AW8624_HAPTIC_ACTIVATE_RTP_MODE) {
-		mutex_unlock(&aw8624->lock);
-		return;
+	if (state && !READ_ONCE(aw8624->suspended)) {
+		if (activate_mode == AW8624_HAPTIC_ACTIVATE_RTP_MODE) {
+			mutex_unlock(&aw8624->lock);
+			return;
+		}
+		/*
+		 * A play queued while a previous stop was in flight may have
+		 * already been started by that worker run; skip duplicate work.
+		 */
+		if (generation && generation == aw8624->last_play_gen) {
+			mutex_unlock(&aw8624->lock);
+			return;
+		}
 	}
-	aw8624_haptic_upload_lra(aw8624, F0_CALI);
 	stop_rtp = aw8624->play_mode == AW8624_HAPTIC_RTP_MODE;
 	if (stop_rtp) {
 		/* Do not let the IRQ refill an RTP stream after switching modes. */
@@ -2619,7 +2696,10 @@ static void aw8624_vibrator_work_routine(struct work_struct *work)
 		aw8624_haptic_set_rtp_aei(aw8624, false);
 		mutex_unlock(&aw8624->rtp_lock);
 	}
-	aw8624_haptic_stop(aw8624);
+	if (aw8624->play_mode != AW8624_HAPTIC_STANDBY_MODE) {
+		aw8624_haptic_stop(aw8624);
+		aw8624->last_play_gen = 0;
+	}
 	/* The old RTP stream no longer needs its timed wakeup source. */
 	if (stop_rtp)
 		pm_relax(aw8624->dev);
@@ -2629,10 +2709,19 @@ static void aw8624_vibrator_work_routine(struct work_struct *work)
 	duration = aw8624->duration;
 	effect_id = aw8624->effect_id;
 	magnitude = aw8624->play.vmax_mv;
+	generation = READ_ONCE(aw8624->play_generation);
 	spin_unlock_irqrestore(&aw8624->input_dev->event_lock, flags);
 	if (state && !READ_ONCE(aw8624->suspended)) {
 		bool timed = false;
 
+		if (activate_mode == AW8624_HAPTIC_ACTIVATE_RTP_MODE) {
+			mutex_unlock(&aw8624->lock);
+			return;
+		}
+		if (READ_ONCE(aw8624->lra_trim_dirty)) {
+			if (aw8624_haptic_upload_lra(aw8624, F0_CALI) >= 0)
+				WRITE_ONCE(aw8624->lra_trim_dirty, false);
+		}
 		if (activate_mode == AW8624_HAPTIC_ACTIVATE_RAM_MODE) {
 			aw8624_haptic_ram_vbat_comp(aw8624, true);
 			aw8624_haptic_play_seq(aw8624, true, activate_mode,
@@ -2650,7 +2739,10 @@ static void aw8624_vibrator_work_routine(struct work_struct *work)
 		} else {
 			/*other mode */
 		}
+		aw8624->last_play_gen = generation;
 		if (timed) {
+			bool stop_now = false;
+
 			if (duration <= 0) {
 				duration = AW8624_DEFAULT_PLAYBACK_MS;
 				spin_lock_irqsave(&aw8624->input_dev->event_lock,
@@ -2660,16 +2752,32 @@ static void aw8624_vibrator_work_routine(struct work_struct *work)
 				spin_unlock_irqrestore(&aw8624->input_dev->event_lock,
 						       flags);
 			}
+			/*
+			 * Serialize hrtimer_start() against playback()'s
+			 * hrtimer_cancel() + play_generation update so a
+			 * preempted timed play can never arm a stale timer.
+			 */
+			spin_lock_irqsave(&aw8624->input_dev->event_lock, flags);
 			if (READ_ONCE(aw8624->state) &&
-			    !READ_ONCE(aw8624->suspended))
+			    !READ_ONCE(aw8624->suspended) &&
+			    READ_ONCE(aw8624->play_generation) == generation)
 				hrtimer_start(&aw8624->timer,
 					      ktime_set(duration / 1000,
 							(duration % 1000) *
 							1000000),
 					      HRTIMER_MODE_REL);
-			else
+			else if (!READ_ONCE(aw8624->state) ||
+				 READ_ONCE(aw8624->suspended))
+				stop_now = true;
+			spin_unlock_irqrestore(&aw8624->input_dev->event_lock,
+					       flags);
+			if (stop_now) {
 				aw8624_haptic_stop(aw8624);
+				aw8624->last_play_gen = 0;
+			}
 		}
+	} else {
+		aw8624->last_play_gen = 0;
 	}
 	mutex_unlock(&aw8624->lock);
 }
@@ -2700,6 +2808,7 @@ static int aw8624_vibrator_init(struct aw8624 *aw8624)
 	INIT_WORK(&aw8624->rtp_work, aw8624_rtp_work_routine);
 	INIT_WORK(&aw8624->gain_work, aw8624_gain_work_routine);
 	INIT_WORK(&aw8624->recover_work, aw8624_recover_work);
+	INIT_DELAYED_WORK(&aw8624->vbat_work, aw8624_vbat_work_routine);
 	mutex_init(&aw8624->firmware_lock);
 	init_waitqueue_head(&aw8624->firmware_wait);
 
@@ -3176,41 +3285,23 @@ static int aw8624_haptics_upload_effect(struct input_dev *dev,
 	struct aw8624 *aw8624 = input_get_drvdata(dev);
 	struct aw8624_ff_effect uploaded = { .effect_type = effect->type };
 	s16 data[CUSTOM_DATA_LEN];
-	ktime_t rem;
-	s64 time_us;
 	int ret = 0;
 
-	if (aw8624->osc_cali_run != 0)
+	if (READ_ONCE(aw8624->osc_cali_run) != 0)
 		return 0;
 	if (effect->id < 0 || effect->id >= dev->ff->max_effects)
 		return -EINVAL;
+	if (READ_ONCE(aw8624->suspended))
+		return -EBUSY;
 
-	if (hrtimer_active(&aw8624->timer)) {
-		rem = hrtimer_get_remaining(&aw8624->timer);
-		time_us = ktime_to_us(rem);
-		if (time_us > 0) {
-			time_us = min_t(s64, time_us, AW8624_MAX_EFFECT_WAIT_US);
-			usleep_range(time_us, time_us + 100);
-		}
-	}
-
-	mutex_lock(&aw8624->lock);
-	if (READ_ONCE(aw8624->suspended)) {
-		ret = -EBUSY;
-		goto out;
-	}
 	while (atomic_read(&aw8624->exit_in_rtp_loop)) {
-		mutex_unlock(&aw8624->lock);
 		ret = wait_event_interruptible(aw8624->stop_wait_q,
 					       !atomic_read(&aw8624->exit_in_rtp_loop));
 		if (ret)
 			return ret;
-		mutex_lock(&aw8624->lock);
 	}
-	if (READ_ONCE(aw8624->suspended)) {
-		ret = -EBUSY;
-		goto out;
-	}
+	if (READ_ONCE(aw8624->suspended))
+		return -EBUSY;
 
 	if (effect->type == FF_CONSTANT) {
 		/*
@@ -3224,17 +3315,13 @@ static int aw8624_haptics_upload_effect(struct input_dev *dev,
 		uploaded.vmax_mv = AW8624_STRONG_MAGNITUDE;
 	} else if (effect->type == FF_PERIODIC) {
 		if (copy_from_user(data, effect->u.periodic.custom_data,
-				   sizeof(data))) {
-			ret = -EFAULT;
-			goto out;
-		}
+				   sizeof(data)))
+			return -EFAULT;
 
 		uploaded.effect_id = data[0];
 		if (uploaded.effect_id < 0 ||
-		    uploaded.effect_id > aw8624->info.effect_max) {
-			ret = -EINVAL;
-			goto out;
-		}
+		    uploaded.effect_id > aw8624->info.effect_max)
+			return -EINVAL;
 		uploaded.vmax_mv = effect->u.periodic.magnitude;
 
 		/* The boundary itself is a RAM pattern, not an RTP blob. */
@@ -3252,32 +3339,42 @@ static int aw8624_haptics_upload_effect(struct input_dev *dev,
 			uploaded.effect_id = 0;
 			uploaded.activate_mode = AW8624_HAPTIC_ACTIVATE_RAM_MODE;
 		} else {
-			if (uploaded.effect_id >= ARRAY_SIZE(aw8624->info.rtp_time)) {
-				ret = -EINVAL;
-				goto out;
-			}
+			if (uploaded.effect_id >= ARRAY_SIZE(aw8624->info.rtp_time))
+				return -EINVAL;
 			uploaded.activate_mode = AW8624_HAPTIC_ACTIVATE_RTP_MODE;
 		}
 
 		/* The HAL combines data[1] seconds and data[2] milliseconds. */
 		if (uploaded.activate_mode == AW8624_HAPTIC_ACTIVATE_RAM_MODE) {
 			int seq0, seq2;
-			u32 play_us = 0;
+			u32 dur_ms = 0;
+			u16 dur0 = 0, dur2 = 0;
 
 			aw8624_resolve_ram_effect(aw8624, uploaded.effect_id,
 						  &seq0, &seq2);
-			if (aw8624->effects_count > 0 && aw8624->predefined)
-				play_us = aw8624->predefined[uploaded.effect_id].play_rate_us;
-			if (seq2 >= 0 && play_us < 85000)
-				play_us = 85000;
-			if (play_us) {
-				data[1] = play_us / 1000000;
-				data[2] = (play_us / 1000) % 1000;
+			smp_rmb();
+			if (seq0 >= 0 && seq0 < AW8624_MAX_RAM_WAVES)
+				dur0 = READ_ONCE(aw8624->ram_wave_dur_ms[seq0]);
+			if (seq2 >= 0 && seq2 < AW8624_MAX_RAM_WAVES)
+				dur2 = READ_ONCE(aw8624->ram_wave_dur_ms[seq2]);
+
+			if (dur0) {
+				dur_ms = dur0 + AW8624_RAM_DUR_MARGIN_MS;
+				if (seq2 >= 0)
+					dur_ms += AW8624_RAM_DOUBLE_WAIT_MS +
+						  (dur2 ? dur2 : dur0);
 			} else {
-				/* ponytail: fallback click timing when child nodes or rates are missing. */
-				data[1] = 0;
-				data[2] = 25;
+				u32 play_us = 0;
+
+				if (aw8624->effects_count > 0 && aw8624->predefined)
+					play_us = aw8624->predefined[uploaded.effect_id].play_rate_us;
+				if (seq2 >= 0 && play_us < 85000)
+					play_us = 85000;
+				/* Fallback click timing when RAM/DT rates are missing. */
+				dur_ms = play_us >= 1000 ? (play_us / 1000) : 25;
 			}
+			data[1] = dur_ms / MSEC_PER_SEC;
+			data[2] = dur_ms % MSEC_PER_SEC;
 		} else {
 			u32 rtp_ms = aw8624->info.rtp_time[uploaded.effect_id];
 
@@ -3287,21 +3384,19 @@ static int aw8624_haptics_upload_effect(struct input_dev *dev,
 			data[2] = rtp_ms % 1000;
 		}
 		if (copy_to_user(effect->u.periodic.custom_data, data,
-				 sizeof(data))) {
-			ret = -EFAULT;
-			goto out;
-		}
+				 sizeof(data)))
+			return -EFAULT;
 	} else {
-		ret = -EINVAL;
-		goto out;
+		return -EINVAL;
 	}
 
 	/* playback runs under event_lock, so publish a complete slot at once. */
 	spin_lock_irq(&dev->event_lock);
-	aw8624->ff_effects[effect->id] = uploaded;
+	if (READ_ONCE(aw8624->suspended))
+		ret = -EBUSY;
+	else
+		aw8624->ff_effects[effect->id] = uploaded;
 	spin_unlock_irq(&dev->event_lock);
-out:
-	mutex_unlock(&aw8624->lock);
 	return ret;
 }
 
@@ -3316,7 +3411,7 @@ static int aw8624_haptics_playback(struct input_dev *dev, int effect_id,
 	VIB_DEBUG("effect_id=%d , val = %d", effect_id, val);
 
 	/*for osc calibration */
-	if (aw8624->osc_cali_run != 0)
+	if (READ_ONCE(aw8624->osc_cali_run) != 0)
 		return 0;
 	if (effect_id < 0 || effect_id >= dev->ff->max_effects)
 		return -EINVAL;
@@ -3338,7 +3433,7 @@ static int aw8624_haptics_playback(struct input_dev *dev, int effect_id,
 		WRITE_ONCE(aw8624->ff_gain, 0xffff);
 	WRITE_ONCE(aw8624->state, val > 0);
 	aw8624->play_requested_at = ktime_get();
-	WRITE_ONCE(aw8624->play_generation, aw8624->play_generation + 1);
+	aw8624_next_play_gen(aw8624);
 
 	if (aw8624->effect_type == FF_CONSTANT &&
 	    aw8624->activate_mode == AW8624_HAPTIC_ACTIVATE_RAM_LOOP_MODE) {
@@ -3425,10 +3520,15 @@ static ssize_t aw8624_activate_test_store(struct device *dev,
 	if (aw8624->test_val == 0) {
 		return count;
 	} else {
-		aw8624->duration = aw8624->test_val;
-		aw8624->state = 1;
-		aw8624->activate_mode = AW8624_HAPTIC_ACTIVATE_RAM_LOOP_MODE;
+		unsigned long flags;
+
+		spin_lock_irqsave(&aw8624->input_dev->event_lock, flags);
 		hrtimer_cancel(&aw8624->timer);
+		aw8624->duration = aw8624->test_val;
+		WRITE_ONCE(aw8624->state, 1);
+		aw8624->activate_mode = AW8624_HAPTIC_ACTIVATE_RAM_LOOP_MODE;
+		aw8624_next_play_gen(aw8624);
+		spin_unlock_irqrestore(&aw8624->input_dev->event_lock, flags);
 		//schedule_work(&aw8624->vibrator_work);
 		queue_work(aw8624->work_queue, &aw8624->vibrator_work);
 	}
@@ -3732,12 +3832,17 @@ static ssize_t aw8624_activate_store(struct device *dev,
 
 	pr_debug("%s: value=%d\n", __FUNCTION__, val);
 
-	mutex_lock(&aw8624->lock);
-	hrtimer_cancel(&aw8624->timer);
+	{
+		unsigned long flags;
 
-	aw8624->state = val;
-
-	mutex_unlock(&aw8624->lock);
+		mutex_lock(&aw8624->lock);
+		spin_lock_irqsave(&aw8624->input_dev->event_lock, flags);
+		hrtimer_cancel(&aw8624->timer);
+		WRITE_ONCE(aw8624->state, val);
+		aw8624_next_play_gen(aw8624);
+		spin_unlock_irqrestore(&aw8624->input_dev->event_lock, flags);
+		mutex_unlock(&aw8624->lock);
+	}
 	//schedule_work(&aw8624->vibrator_work);
 	queue_work(aw8624->work_queue, &aw8624->vibrator_work);
 
@@ -4430,13 +4535,13 @@ static ssize_t aw8624_osc_cali_store(struct device *dev,
 
 	mutex_lock(&aw8624->lock);
 	/*osc calibration flag start,Other behaviors are forbidden */
-	aw8624->osc_cali_run = 1;
+	WRITE_ONCE(aw8624->osc_cali_run, 1);
 	if (val == 1) {
 		aw8624_rtp_osc_calibration(aw8624);
 		aw8624_rtp_trim_lra_calibration(aw8624);
 	}
 
-	aw8624->osc_cali_run = 0;
+	WRITE_ONCE(aw8624->osc_cali_run, 0);
 	/*osc calibration flag end,Other behaviors are permitted */
 	mutex_unlock(&aw8624->lock);
 
@@ -4499,6 +4604,7 @@ static ssize_t aw8624_f0_save_store(struct device *dev,
 	if (rc < 0)
 		return rc;
 	aw8624->f0_calib_data = val;
+	WRITE_ONCE(aw8624->lra_trim_dirty, true);
 	return count;
 }
 
@@ -4632,7 +4738,7 @@ static void aw8624_block_new_effects(struct aw8624 *aw8624)
 	spin_lock_irqsave(&aw8624->input_dev->event_lock, flags);
 	WRITE_ONCE(aw8624->suspended, true);
 	WRITE_ONCE(aw8624->state, 0);
-	WRITE_ONCE(aw8624->play_generation, aw8624->play_generation + 1);
+	aw8624_next_play_gen(aw8624);
 	spin_unlock_irqrestore(&aw8624->input_dev->event_lock, flags);
 }
 
@@ -4651,6 +4757,7 @@ static void aw8624_quiesce(struct aw8624 *aw8624)
 	cancel_work_sync(&aw8624->gain_work);
 	cancel_work_sync(&aw8624->haptic_audio.work);
 	cancel_work_sync(&aw8624->recover_work);
+	cancel_delayed_work_sync(&aw8624->vbat_work);
 	/* A worker already running at the first cancellation can arm a timer. */
 	hrtimer_cancel(&aw8624->timer);
 	hrtimer_cancel(&aw8624->haptic_audio.timer);
@@ -4662,6 +4769,7 @@ static void aw8624_quiesce(struct aw8624 *aw8624)
 	aw8624_haptic_set_rtp_aei(aw8624, false);
 	mutex_unlock(&aw8624->rtp_lock);
 	aw8624_haptic_stop(aw8624);
+	aw8624->last_play_gen = 0;
 	atomic_set(&aw8624->exit_in_rtp_loop, 0);
 	wake_up_interruptible(&aw8624->stop_wait_q);
 	pm_relax(aw8624->dev);
@@ -4703,7 +4811,7 @@ static void aw8624_recover_work(struct work_struct *work)
 	hrtimer_cancel(&aw8624->timer);
 	spin_lock_irqsave(&aw8624->input_dev->event_lock, flags);
 	WRITE_ONCE(aw8624->state, 0);
-	WRITE_ONCE(aw8624->play_generation, aw8624->play_generation + 1);
+	aw8624_next_play_gen(aw8624);
 	spin_unlock_irqrestore(&aw8624->input_dev->event_lock, flags);
 	atomic_set(&aw8624->exit_in_rtp_loop, 1);
 
