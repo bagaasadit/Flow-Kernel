@@ -64,6 +64,9 @@ jobs:
       - name: Test Flow 2.5-rc7 energy, extcon/dwc3 and AnyKernel3 logic
         run: python3 tools/testing/selftests/flow_rc7/run.py
 
+      - name: Test Flow 2.5-rc8 Zero-DTB thermal fallback logic
+        run: python3 tools/testing/selftests/flow_thermal/run.py
+
       - name: Show build inputs
         run: |
           set -euo pipefail
@@ -634,6 +637,32 @@ jobs:
             fail=1
           fi
 
+          if grep -qE '^obj-\$\(CONFIG_THERMAL_OF\)[[:space:]]*\+=[[:space:]]*flow_thermal_fallback\.o$' drivers/thermal/Makefile && \
+             grep -qF 'flow_dt_quiet_step_available' drivers/thermal/flow_thermal_fallback.c && \
+             grep -qF 'flow_chg_arbitrate' drivers/thermal/flow_thermal_fallback.c && \
+             grep -qF '.temperature = 46500,' drivers/thermal/flow_thermal_fallback.c && \
+             grep -qF '.temperature = 51500,' drivers/thermal/flow_thermal_fallback.c && \
+             grep -qF '.trip_mc = 40500, .clear_mc = 39500' drivers/thermal/flow_thermal_fallback.c && \
+             grep -qF '.trip_mc = 46500, .clear_mc = 44500' drivers/thermal/flow_thermal_fallback.c && \
+             grep -qF '#define FLOW_CHG_PCB_PAUSE_MC' drivers/thermal/flow_thermal_fallback.c && \
+             grep -qF 'POWER_SUPPLY_PROP_CHARGING_ENABLED' drivers/thermal/flow_thermal_fallback.c && \
+             grep -qF 'POWER_SUPPLY_STATUS_FULL' drivers/thermal/flow_thermal_fallback.c && \
+             grep -qF 'IS_BUILTIN(CONFIG_DRM_MSM)' drivers/thermal/flow_thermal_fallback.c && \
+             grep -qF 'INIT_DEFERRABLE_WORK' drivers/thermal/flow_thermal_fallback.c && \
+             ! grep -qE 'enable_irq_wake|wakeup_source|__pm_stay_awake' drivers/thermal/flow_thermal_fallback.c; then
+            echo "  ok   drivers/thermal/flow_thermal_fallback.c Zero-DTB +1.5C skin & charging fallback verified (idle-silent, non-wakeup)"
+          else
+            echo "::error::drivers/thermal/flow_thermal_fallback.c or Makefile missing Zero-DTB thermal fallback invariants"
+            fail=1
+          fi
+
+          if [ -f out/drivers/thermal/flow_thermal_fallback.o ] || grep -qE "CC[[:space:]]+drivers/thermal/flow_thermal_fallback\.o" "$RUNNER_TEMP/build.log"; then
+            echo "  ok   drivers/thermal/flow_thermal_fallback.o compiled"
+          else
+            echo "::error::drivers/thermal/flow_thermal_fallback.o was never compiled"
+            fail=1
+          fi
+
           # Packaging assertions (Zero-DTB cross-ROM safety & rebrand checks)
           if [ -f AnyKernel/Image.gz ]; then
             echo "  ok   AnyKernel/Image.gz packaged"
@@ -752,6 +781,12 @@ jobs:
               echo "  ok   image contains '$EXPECTED_REL'"
             else
               echo "::error::image is missing '$EXPECTED_REL'"
+              fail=1
+            fi
+            if grep -qa -- "Zero-DTB fallback active: quiet-therm-step" "$img"; then
+              echo "  ok   image contains Zero-DTB thermal fallback"
+            else
+              echo "::error::image is missing Zero-DTB thermal fallback"
               fail=1
             fi
             if [ "$FLOW_FLAVOR" = "BakaSU" ]; then
