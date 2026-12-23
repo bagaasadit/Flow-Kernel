@@ -43,20 +43,34 @@ ui_print "  ──────────────────────�
 ui_print " ";
 
 BACKUP_OK=0
+BACKUP_PRESERVED=0
 if mountpoint -q /data; then
 	BOOT_DEV="/dev/block/bootdevice/by-name/boot";
 	[ -e "$BOOT_DEV" ] || BOOT_DEV="/dev/block/by-name/boot";
-	if [ -e "$BOOT_DEV" ] && dd if="$BOOT_DEV" of=/sdcard/backup_boot_pre_flow.img >/dev/null 2>&1; then
+	if [ ! -f /sdcard/backup_boot_pre_flow.img ]; then
+		if [ -e "$BOOT_DEV" ] && dd if="$BOOT_DEV" of=/sdcard/backup_boot_pre_flow.img.tmp bs=1048576 >/dev/null 2>&1 && [ -s /sdcard/backup_boot_pre_flow.img.tmp ] && mv -f /sdcard/backup_boot_pre_flow.img.tmp /sdcard/backup_boot_pre_flow.img >/dev/null 2>&1; then
+			sync;
+			BACKUP_OK=1;
+		else
+			rm -f /sdcard/backup_boot_pre_flow.img.tmp >/dev/null 2>&1;
+		fi;
+	else
 		BACKUP_OK=1;
-		if [ -f "$AKHOME/dtbo.img" ]; then
-			DTBO_DEV="/dev/block/bootdevice/by-name/dtbo";
-			[ -e "$DTBO_DEV" ] || DTBO_DEV="/dev/block/by-name/dtbo";
-			if [ ! -e "$DTBO_DEV" ] || ! dd if="$DTBO_DEV" of=/sdcard/backup_dtbo_pre_flow.img >/dev/null 2>&1; then
-				BACKUP_OK=0;
-			fi;
+		BACKUP_PRESERVED=1;
+	fi;
+	if [ "$BACKUP_OK" = "1" ] && [ -f "$AKHOME/dtbo.img" ] && [ ! -f /sdcard/backup_dtbo_pre_flow.img ]; then
+		DTBO_DEV="/dev/block/bootdevice/by-name/dtbo";
+		[ -e "$DTBO_DEV" ] || DTBO_DEV="/dev/block/by-name/dtbo";
+		if [ -e "$DTBO_DEV" ] && dd if="$DTBO_DEV" of=/sdcard/backup_dtbo_pre_flow.img.tmp bs=1048576 >/dev/null 2>&1 && [ -s /sdcard/backup_dtbo_pre_flow.img.tmp ] && mv -f /sdcard/backup_dtbo_pre_flow.img.tmp /sdcard/backup_dtbo_pre_flow.img >/dev/null 2>&1; then
+			sync;
+		else
+			rm -f /sdcard/backup_dtbo_pre_flow.img.tmp >/dev/null 2>&1;
+			BACKUP_OK=0;
 		fi;
 	fi;
-	if [ "$BACKUP_OK" = "1" ]; then
+	if [ "$BACKUP_PRESERVED" = "1" ] && [ "$BACKUP_OK" = "1" ]; then
+		ui_print "  • Preserving existing pre-Flow backup .. OK";
+	elif [ "$BACKUP_OK" = "1" ]; then
 		ui_print "  • Backing up pre-Flow image .. OK";
 	else
 		ui_print "  [!] Pre-Flow backup failed; proceeding...";
@@ -76,17 +90,22 @@ if [ "$FLOW_FLAVOR" = "BakaSU" ] && [ -f "$SPLITIMG/ramdisk.cpio" ]; then
 	[ -z "$_mb" ] && command -v magiskboot >/dev/null 2>&1 && _mb="magiskboot";
 	if [ -n "$_mb" ]; then
 		"$_mb" cpio "$SPLITIMG/ramdisk.cpio" test >/dev/null 2>&1;
-		if [ $? -eq 1 ]; then
-			abort "Magisk detected in boot ramdisk! Flashing Flow Kernel BakaSU over Magisk causes a dual-root bootloop. Restore stock boot.img first, or flash Flow Kernel Vanilla (Non-KSU).";
+		_mb_rc=$?;
+		if [ "$_mb_rc" -eq 1 ]; then
+			abort "Magisk detected in boot ramdisk (rc=1)! Flashing Flow Kernel BakaSU over Magisk causes a dual-root bootloop. Restore stock boot.img first, or flash Flow Kernel Vanilla (Non-KSU).";
+		elif [ "$_mb_rc" -ne 0 ]; then
+			abort "Unsupported/legacy ramdisk root or non-stock ramdisk detected (magiskboot cpio test rc=${_mb_rc})! Flashing Flow Kernel BakaSU over a patched ramdisk causes a dual-root bootloop. Restore stock boot.img first, or flash Flow Kernel Vanilla (Non-KSU).";
 		fi;
 	fi;
 fi;
 
 flash_boot || abort "flash_boot failed";
+sync;
 ui_print "  • Flashing kernel (Image.gz) ... OK";
 
 if [ -f "$AKHOME/dtbo.img" ]; then
 	flash_generic dtbo || abort "flash_dtbo failed";
+	sync;
 	ui_print "  • Flashing dtbo ................ OK";
 else
 	ui_print "  • Preserving ROM dtb & dtbo .... OK";

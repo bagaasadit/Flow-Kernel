@@ -314,6 +314,7 @@ struct dwc3_msm {
 	bool			hc_died;
 
 	struct extcon_nb	*extcon;
+	int			extcon_cnt;
 	int			ext_idx;
 	struct notifier_block	host_nb;
 
@@ -3543,15 +3544,49 @@ static int dwc3_msm_vbus_notifier(struct notifier_block *nb,
 	return NOTIFY_DONE;
 }
 
+static void dwc3_msm_extcon_unregister(struct dwc3_msm *mdwc)
+{
+	int idx;
+
+	if (!mdwc->extcon)
+		return;
+
+	for (idx = mdwc->extcon_cnt - 1; idx >= 0; idx--) {
+		struct extcon_dev *edev = mdwc->extcon[idx].edev;
+
+		if (!edev)
+			continue;
+
+		if (mdwc->extcon[idx].blocking_sync_nb.notifier_call) {
+			extcon_unregister_blocking_notifier(edev,
+				EXTCON_USB_HOST,
+				&mdwc->extcon[idx].blocking_sync_nb);
+			mdwc->extcon[idx].blocking_sync_nb.notifier_call = NULL;
+		}
+		if (mdwc->extcon[idx].id_nb.notifier_call) {
+			extcon_unregister_notifier(edev, EXTCON_USB_HOST,
+				&mdwc->extcon[idx].id_nb);
+			mdwc->extcon[idx].id_nb.notifier_call = NULL;
+		}
+		if (mdwc->extcon[idx].vbus_nb.notifier_call) {
+			extcon_unregister_notifier(edev, EXTCON_USB,
+				&mdwc->extcon[idx].vbus_nb);
+			mdwc->extcon[idx].vbus_nb.notifier_call = NULL;
+		}
+		mdwc->extcon[idx].edev = NULL;
+	}
+	mdwc->extcon_cnt = 0;
+}
+
 static int dwc3_msm_extcon_register(struct dwc3_msm *mdwc)
 {
 	struct device_node *node = mdwc->dev->of_node;
 	struct extcon_dev *edev;
 	int idx, extcon_cnt, ret = 0;
-	bool check_vbus_state, check_id_state, phandle_found = false;
+	bool phandle_found = false;
 
 	extcon_cnt = of_count_phandle_with_args(node, "extcon", NULL);
-	if (extcon_cnt < 0) {
+	if (extcon_cnt <= 0) {
 		dev_err(mdwc->dev, "of_count_phandle_with_args failed\n");
 		return -ENODEV;
 	}
@@ -3561,55 +3596,83 @@ static int dwc3_msm_extcon_register(struct dwc3_msm *mdwc)
 	if (!mdwc->extcon)
 		return -ENOMEM;
 
+	/*
+	 * Resolve every extcon phandle before registering any notifier so an
+	 * error or -EPROBE_DEFER on a later entry never leaves dangling
+	 * notifier blocks or queued resume_work from earlier entries.
+	 */
 	for (idx = 0; idx < extcon_cnt; idx++) {
 		edev = extcon_get_edev_by_phandle(mdwc->dev, idx);
-		if (IS_ERR(edev) && PTR_ERR(edev) != -ENODEV)
-			return PTR_ERR(edev);
+		if (IS_ERR(edev) && PTR_ERR(edev) != -ENODEV) {
+			ret = PTR_ERR(edev);
+			goto err_free;
+		}
 
 		if (IS_ERR_OR_NULL(edev))
 			continue;
 
-		check_vbus_state = check_id_state = true;
 		phandle_found = true;
-
 		mdwc->extcon[idx].mdwc = mdwc;
 		mdwc->extcon[idx].edev = edev;
 		mdwc->extcon[idx].idx = idx;
+	}
+
+	if (!phandle_found) {
+		dev_err(mdwc->dev, "no extcon device found\n");
+		ret = -ENODEV;
+		goto err_free;
+	}
+
+	mdwc->extcon_cnt = extcon_cnt;
+
+	for (idx = 0; idx < extcon_cnt; idx++) {
+		edev = mdwc->extcon[idx].edev;
+		if (!edev)
+			continue;
 
 		mdwc->extcon[idx].vbus_nb.notifier_call =
 						dwc3_msm_vbus_notifier;
 		ret = extcon_register_notifier(edev, EXTCON_USB,
 						&mdwc->extcon[idx].vbus_nb);
 		if (ret < 0)
-			check_vbus_state = false;
+			mdwc->extcon[idx].vbus_nb.notifier_call = NULL;
 
 		mdwc->extcon[idx].id_nb.notifier_call = dwc3_msm_id_notifier;
 		ret = extcon_register_notifier(edev, EXTCON_USB_HOST,
 						&mdwc->extcon[idx].id_nb);
 		if (ret < 0)
-			check_id_state = false;
+			mdwc->extcon[idx].id_nb.notifier_call = NULL;
 
 		mdwc->extcon[idx].blocking_sync_nb.notifier_call =
 					dwc3_usb_blocking_sync;
-		extcon_register_blocking_notifier(edev, EXTCON_USB_HOST,
+		ret = extcon_register_blocking_notifier(edev, EXTCON_USB_HOST,
 					&mdwc->extcon[idx].blocking_sync_nb);
+		if (ret < 0)
+			mdwc->extcon[idx].blocking_sync_nb.notifier_call = NULL;
+	}
 
-		/* Update initial VBUS/ID state */
-		if (check_vbus_state && extcon_get_state(edev, EXTCON_USB))
+	/* Update initial VBUS/ID state once all notifiers are registered */
+	for (idx = 0; idx < extcon_cnt; idx++) {
+		edev = mdwc->extcon[idx].edev;
+		if (!edev)
+			continue;
+
+		if (mdwc->extcon[idx].vbus_nb.notifier_call &&
+				extcon_get_state(edev, EXTCON_USB))
 			dwc3_msm_vbus_notifier(&mdwc->extcon[idx].vbus_nb,
 						true, edev);
-		else  if (check_id_state &&
+		else if (mdwc->extcon[idx].id_nb.notifier_call &&
 				extcon_get_state(edev, EXTCON_USB_HOST))
 			dwc3_msm_id_notifier(&mdwc->extcon[idx].id_nb,
 						true, edev);
 	}
 
-	if (!phandle_found) {
-		dev_err(mdwc->dev, "no extcon device found\n");
-		return -ENODEV;
-	}
-
 	return 0;
+
+err_free:
+	devm_kfree(mdwc->dev, mdwc->extcon);
+	mdwc->extcon = NULL;
+	return ret;
 }
 
 #define SMMU_BASE	0x90000000 /* Device address range base */
@@ -4387,6 +4450,8 @@ static int dwc3_msm_remove(struct platform_device *pdev)
 	device_remove_file(&pdev->dev, &dev_attr_mode);
 	device_remove_file(&pdev->dev, &dev_attr_usb_data_enabled);
 
+	dwc3_msm_extcon_unregister(mdwc);
+
 	if (mdwc->dpdm_nb.notifier_call) {
 		regulator_unregister_notifier(mdwc->dpdm_reg, &mdwc->dpdm_nb);
 		mdwc->dpdm_nb.notifier_call = NULL;
@@ -4416,6 +4481,7 @@ static int dwc3_msm_remove(struct platform_device *pdev)
 	}
 
 	cancel_delayed_work_sync(&mdwc->perf_vote_work);
+	cancel_work_sync(&mdwc->resume_work);
 	cancel_delayed_work_sync(&mdwc->sm_work);
 
 	dwc3_msm_clear_hsphy_flags(mdwc, PHY_HOST_MODE);

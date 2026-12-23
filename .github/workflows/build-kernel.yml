@@ -61,6 +61,9 @@ jobs:
       - name: Test haptics logic
         run: python3 tools/testing/selftests/aw8624/run.py
 
+      - name: Test Flow 2.5-rc7 energy, extcon/dwc3 and AnyKernel3 logic
+        run: python3 tools/testing/selftests/flow_rc7/run.py
+
       - name: Show build inputs
         run: |
           set -euo pipefail
@@ -580,6 +583,57 @@ jobs:
             fail=1
           fi
 
+          if grep -qF 'busy_cost_uses_freq' kernel/sched/energy.c && \
+             grep -qF 'be32_to_cpup(val) > SCHED_CAPACITY_SCALE' kernel/sched/energy.c && \
+             awk '
+               /^static int sched_energy_probe\(/ {in_fn=1}
+               in_fn && /^\}/ {in_fn=0}
+               in_fn && index($0, "mutex_lock(&sched_domains_mutex)") {lk=1}
+               in_fn && lk && index($0, "mutex_unlock(&sched_domains_mutex)") {ul=1}
+               END {exit !(lk && ul)}
+             ' kernel/sched/energy.c; then
+            echo "  ok   kernel/sched/energy.c auto-detects Zero-DTB frequency energy model (>SCHED_CAPACITY_SCALE) and serializes cap updates with sched_domains_mutex"
+          else
+            echo "::error::kernel/sched/energy.c missing Zero-DTB freq-energy-model auto-detection or sched_domains_mutex serialization"
+            fail=1
+          fi
+
+          if awk '
+            /^struct extcon_dev \*extcon_get_edev_by_phandle\(/ {in_fn=1; in_avail=0}
+            in_fn && /^\}/ {in_fn=0; in_avail=0}
+            in_fn && index($0, "!of_device_is_available(node)") {in_avail=1}
+            in_avail && index($0, "of_node_put(node)") {put=1}
+            in_avail && index($0, "ERR_PTR(-ENODEV)") {enodev=1}
+            in_avail && /^[[:space:]]*\}[[:space:]]*$/ {in_avail=0}
+            END {exit !(put && enodev)}
+          ' drivers/extcon/extcon.c; then
+            echo "  ok   drivers/extcon/extcon.c puts DT node and returns -ENODEV for disabled DT extcon nodes"
+          else
+            echo "::error::drivers/extcon/extcon.c missing of_device_is_available(node) of_node_put/-ENODEV guard"
+            fail=1
+          fi
+
+          if grep -qF 'static void dwc3_msm_extcon_unregister(' drivers/usb/dwc3/dwc3-msm.c && \
+             awk '
+               /^static int dwc3_msm_extcon_register\(/ {in_fn=1; line=0}
+               in_fn && /^\}/ {in_fn=0}
+               in_fn {
+                 line++
+                 if (index($0, "extcon_get_edev_by_phandle(")) phandle_line=line
+                 if (phandle_line > 0 && !second_loop && /for \(idx = 0; idx < extcon_cnt; idx\+\+\)/) second_loop=line
+                 if (index($0, "extcon_register_notifier(") && !reg_line) reg_line=line
+               }
+               /^static int dwc3_msm_remove\(/ {in_rm=1}
+               in_rm && /^\}/ {in_rm=0}
+               in_rm && index($0, "dwc3_msm_extcon_unregister(mdwc)") {rm_unreg=1}
+               END {exit !(phandle_line > 0 && second_loop > phandle_line && reg_line > second_loop && rm_unreg)}
+             ' drivers/usb/dwc3/dwc3-msm.c; then
+            echo "  ok   drivers/usb/dwc3/dwc3-msm.c resolves all extcon phandles before registering notifiers and unregisters on remove"
+          else
+            echo "::error::drivers/usb/dwc3/dwc3-msm.c missing safe two-pass extcon registration or unregister cleanup"
+            fail=1
+          fi
+
           # Packaging assertions (Zero-DTB cross-ROM safety & rebrand checks)
           if [ -f AnyKernel/Image.gz ]; then
             echo "  ok   AnyKernel/Image.gz packaged"
@@ -626,6 +680,18 @@ jobs:
             echo "  ok   AnyKernel3 banner & anykernel.sh match ${FLOW_TITLE} (${FLOW_FLAVOR})"
           else
             echo "::error::AnyKernel3 banner/anykernel.sh version/title mismatch for ${FLOW_TITLE} (${FLOW_FLAVOR})"
+            fail=1
+          fi
+          if grep -qF '[ ! -f /sdcard/backup_boot_pre_flow.img ]' AnyKernel/anykernel.sh && \
+             grep -qF '"$_mb_rc" -ne 0' AnyKernel/anykernel.sh && \
+             awk '
+               /flash_boot \|\| abort/ { fb=NR }
+               fb && NR == fb + 1 && /^[[:space:]]*sync;[[:space:]]*$/ { ok=1 }
+               END { exit !ok }
+             ' AnyKernel/anykernel.sh; then
+            echo "  ok   AnyKernel/anykernel.sh guards pre-Flow backup, checks magiskboot rc != 0, and syncs after flash_boot"
+          else
+            echo "::error::AnyKernel/anykernel.sh missing backup guard, rc != 0 magiskboot check, or post-flash sync"
             fail=1
           fi
 

@@ -1447,6 +1447,12 @@ struct extcon_dev *extcon_get_edev_by_phandle(struct device *dev, int index)
 		return ERR_PTR(-ENODEV);
 	}
 
+	if (!of_device_is_available(node)) {
+		dev_dbg(dev, "extcon node %pOF is disabled\n", node);
+		of_node_put(node);
+		return ERR_PTR(-ENODEV);
+	}
+
 	mutex_lock(&extcon_dev_list_lock);
 	list_for_each_entry(edev, &extcon_dev_list, entry) {
 		if (edev->dev.parent && edev->dev.parent->of_node == node) {
