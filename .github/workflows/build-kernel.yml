@@ -682,14 +682,14 @@ jobs:
             echo "::error::AnyKernel3 banner/anykernel.sh version/title mismatch for ${FLOW_TITLE} (${FLOW_FLAVOR})"
             fail=1
           fi
-          if grep -qF '[ ! -f /sdcard/backup_boot_pre_flow.img ]' AnyKernel/anykernel.sh && \
+          if grep -qF '[ ! -f /sdcard/backup_boot_pre_flow.img ] || [ ! -s /sdcard/backup_boot_pre_flow.img ]' AnyKernel/anykernel.sh && \
              grep -qF '"$_mb_rc" -ne 0' AnyKernel/anykernel.sh && \
              awk '
                /flash_boot \|\| abort/ { fb=NR }
                fb && NR == fb + 1 && /^[[:space:]]*sync;[[:space:]]*$/ { ok=1 }
                END { exit !ok }
              ' AnyKernel/anykernel.sh; then
-            echo "  ok   AnyKernel/anykernel.sh guards pre-Flow backup, checks magiskboot rc != 0, and syncs after flash_boot"
+            echo "  ok   AnyKernel/anykernel.sh guards pre-Flow backup (missing/0-byte), checks magiskboot rc != 0, and syncs after flash_boot"
           else
             echo "::error::AnyKernel/anykernel.sh missing backup guard, rc != 0 magiskboot check, or post-flash sync"
             fail=1

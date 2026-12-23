@@ -47,7 +47,7 @@ BACKUP_PRESERVED=0
 if mountpoint -q /data; then
 	BOOT_DEV="/dev/block/bootdevice/by-name/boot";
 	[ -e "$BOOT_DEV" ] || BOOT_DEV="/dev/block/by-name/boot";
-	if [ ! -f /sdcard/backup_boot_pre_flow.img ]; then
+	if [ ! -f /sdcard/backup_boot_pre_flow.img ] || [ ! -s /sdcard/backup_boot_pre_flow.img ]; then
 		if [ -e "$BOOT_DEV" ] && dd if="$BOOT_DEV" of=/sdcard/backup_boot_pre_flow.img.tmp bs=1048576 >/dev/null 2>&1 && [ -s /sdcard/backup_boot_pre_flow.img.tmp ] && mv -f /sdcard/backup_boot_pre_flow.img.tmp /sdcard/backup_boot_pre_flow.img >/dev/null 2>&1; then
 			sync;
 			BACKUP_OK=1;
@@ -58,7 +58,7 @@ if mountpoint -q /data; then
 		BACKUP_OK=1;
 		BACKUP_PRESERVED=1;
 	fi;
-	if [ "$BACKUP_OK" = "1" ] && [ -f "$AKHOME/dtbo.img" ] && [ ! -f /sdcard/backup_dtbo_pre_flow.img ]; then
+	if [ "$BACKUP_OK" = "1" ] && [ -f "$AKHOME/dtbo.img" ] && { [ ! -f /sdcard/backup_dtbo_pre_flow.img ] || [ ! -s /sdcard/backup_dtbo_pre_flow.img ]; }; then
 		DTBO_DEV="/dev/block/bootdevice/by-name/dtbo";
 		[ -e "$DTBO_DEV" ] || DTBO_DEV="/dev/block/by-name/dtbo";
 		if [ -e "$DTBO_DEV" ] && dd if="$DTBO_DEV" of=/sdcard/backup_dtbo_pre_flow.img.tmp bs=1048576 >/dev/null 2>&1 && [ -s /sdcard/backup_dtbo_pre_flow.img.tmp ] && mv -f /sdcard/backup_dtbo_pre_flow.img.tmp /sdcard/backup_dtbo_pre_flow.img >/dev/null 2>&1; then

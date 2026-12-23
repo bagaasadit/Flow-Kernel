@@ -15,7 +15,9 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[4]
 HERE = Path(__file__).resolve().parent
-_PRERELEASE_MARKER_RE = re.compile(r"-(?:rc|beta|alpha|test)(?:[0-9._-]|$)", re.I)
+_PRERELEASE_MARKER_RE = re.compile(
+    r"(?i:[-_.](?:rc|beta|alpha|test))(?:[0-9._-]|[A-Z]|(?i:helios)|$)"
+)
 
 
 def _validate_localversion(localver: str) -> str:
@@ -345,6 +347,22 @@ def run_anykernel_tests() -> None:
             fb_idx = events.index("flash_boot")
             assert events[fb_idx + 1] == "sync", events
 
+            # 2b. Preexisting 0-byte boot backup must be replaced, never preserved
+            rc, ui, events, sd = run_anykernel_case(
+                tmp_root,
+                f"{sh_label}_zero_preexisting_backup",
+                preexisting_boot_backup=b"",
+                boot_dev_bytes=b"RECOVERED_STOCK_BOOT",
+                shell_cmd=sh_cmd,
+            )
+            assert rc == 0, ui
+            assert (sd / "backup_boot_pre_flow.img").read_bytes() == b"RECOVERED_STOCK_BOOT"
+            assert not (sd / "backup_boot_pre_flow.img.tmp").exists()
+            assert "Backing up pre-Flow image .. OK" in ui
+            assert "Preserving existing pre-Flow backup" not in ui
+            fb_idx = events.index("flash_boot")
+            assert events[fb_idx + 1] == "sync", events
+
             # 3. Failed dd removes .tmp and never leaves corrupt backup_boot_pre_flow.img
             rc, ui, events, sd = run_anykernel_case(
                 tmp_root, f"{sh_label}_dd_fail", dd_fail_boot=True, shell_cmd=sh_cmd
@@ -424,45 +442,90 @@ def run_anykernel_tests() -> None:
             dtbo_idx = events.index("flash_generic:dtbo")
             assert events[dtbo_idx + 1] == "sync", events
 
+            # 9b. Preexisting 0-byte dtbo backup must be replaced when dtbo.img is present
+            rc, ui, events, sd = run_anykernel_case(
+                tmp_root,
+                f"{sh_label}_dtbo_zero_preexisting",
+                include_dtbo=True,
+                preexisting_boot_backup=b"CLEAN_BOOT",
+                preexisting_dtbo_backup=b"",
+                dtbo_dev_bytes=b"RECOVERED_DTBO",
+                shell_cmd=sh_cmd,
+            )
+            assert rc == 0, ui
+            assert (sd / "backup_boot_pre_flow.img").read_bytes() == b"CLEAN_BOOT"
+            assert (sd / "backup_dtbo_pre_flow.img").read_bytes() == b"RECOVERED_DTBO"
+            dtbo_idx = events.index("flash_generic:dtbo")
+            assert events[dtbo_idx + 1] == "sync", events
+
         if have_arm64_tools:
             _run_real_magiskboot_tests(tmp_root, mb_path, bb_path)
 
         # 10. Verify CONFIG_LOCALVERSION guard and build.sh sed stamping on both flavors
-        for valid_lv, expected_id in (
+        for prerelease_lv, expected_id in (
             ("-Flow-2.5-rc7", "2.5-rc7"),
-            ("-Flow-2.5-Helios", "2.5-Helios"),
+            ("-Flow-2.5-beta1", "2.5-beta1"),
+            ("-Flow-2.5-alpha", "2.5-alpha"),
+            ("-Flow-2.5-test", "2.5-test"),
         ):
-            assert _validate_localversion(valid_lv) == expected_id
+            assert _PRERELEASE_MARKER_RE.search(prerelease_lv) is not None, prerelease_lv
+            assert _validate_localversion(prerelease_lv) == expected_id
+        for release_lv, expected_id in (
+            ("-Flow-2.5-Helios", "2.5-Helios"),
+            ("-Flow-2.0-Aphelion", "2.0-Aphelion"),
+            ("-Flow-2.5-Alphard", "2.5-Alphard"),
+            ("-Flow-2.5-Testudo", "2.5-Testudo"),
+            ("-Flow-2.5-Betelgeuse", "2.5-Betelgeuse"),
+        ):
+            assert _PRERELEASE_MARKER_RE.search(release_lv) is None, release_lv
+            assert _validate_localversion(release_lv) == expected_id
         for bad_lv in (
+            "",
+            "-Flow-",
+            "-Other-2.5",
             "-Flow-2.5-rc7-Helios",
             "-Flow-2.5-Helios-rc7",
+            "-Flow-2.5-Helios-rc",
             "-Flow-2.5-beta1-Helios",
             "-Flow-2.5-alpha-Helios",
             "-Flow-2.5-test-Helios",
             "-Flow-2.5-RC7-helios",
+            "-Flow-2.5-rcHelios",
+            "-Flow-2.5-betaHelios",
+            "-Flow-2.5-alphaHelios",
+            "-Flow-2.5-testHelios",
+            "-Flow-2.5-rchelios",
+            "-Flow-2.5-Helios_rc7",
+            "-Flow-2.5-Helios.rc7",
         ):
             try:
                 _validate_localversion(bad_lv)
             except AssertionError:
                 pass
             else:
-                raise AssertionError(f"expected pre-release codename rejection for {bad_lv!r}")
+                raise AssertionError(f"expected localversion rejection for {bad_lv!r}")
 
         defconfig = (ROOT / "arch/arm64/configs/vendor/xiaomi/miatoll_defconfig").read_text()
         m = re.search(r'^CONFIG_LOCALVERSION="([^"]+)"', defconfig, re.M)
         assert m, "CONFIG_LOCALVERSION missing in miatoll_defconfig"
         localver = m.group(1)
-        flow_id = _validate_localversion(localver)
-        if localver == "-Flow-2.5-rc7":
-            assert "Helios" not in localver, f"forbidden codename in {localver}"
-        flow_ver_display = flow_id.replace("-", " ")
-        flow_title = f"Flow {flow_ver_display}"
+        _validate_localversion(localver)
 
-        for flavor in ("BakaSU", "Vanilla"):
-            ak_dir = tmp_root / f"stamp_{flavor}"
-            shutil.copytree(ROOT / "AnyKernel3", ak_dir)
-            root_desc = "Vanilla (Non-KSU / Magisk OK)" if flavor == "Vanilla" else "BakaSU + SUSFS"
-            cmd = f"""
+        stamp_versions = [localver]
+        if "-Flow-2.5-Helios" not in stamp_versions:
+            stamp_versions.append("-Flow-2.5-Helios")
+
+        for lv in stamp_versions:
+            flow_id = _validate_localversion(lv)
+            flow_ver_display = flow_id.replace("-", " ")
+            flow_title = f"Flow {flow_ver_display}"
+            is_prerelease = _PRERELEASE_MARKER_RE.search(lv) is not None
+
+            for flavor in ("BakaSU", "Vanilla"):
+                ak_dir = tmp_root / f"stamp_{flow_id}_{flavor}"
+                shutil.copytree(ROOT / "AnyKernel3", ak_dir)
+                root_desc = "Vanilla (Non-KSU / Magisk OK)" if flavor == "Vanilla" else "BakaSU + SUSFS"
+                cmd = f"""
 set -euo pipefail
 sed -i -E "s|^([[:space:]]*).*[[:space:]]+•([[:space:]]+miatoll)|     {flow_ver_display}  •\\2|" "{ak_dir}/banner"
 sed -i -E "s|^kernel\\.string=.*|kernel.string={flow_title} ({flavor}) by bagaasadit|" "{ak_dir}/anykernel.sh"
@@ -471,14 +534,19 @@ sed -i -E "s|(Version[[:space:]]*:[[:space:]]*)[^\\"]+(\\"?;?)|\\1{flow_ver_disp
 sed -i -E "s|(Root[[:space:]]*:[[:space:]]*)[^\\"]+(\\"?;?)|\\1{root_desc}\\2|" "{ak_dir}/anykernel.sh"
 sh -n "{ak_dir}/anykernel.sh"
 """
-            subprocess.run(["bash", "-c", cmd], check=True)
-            stamped = (ak_dir / "anykernel.sh").read_text()
-            banner = (ak_dir / "banner").read_text()
-            assert flow_ver_display in banner
-            assert f"kernel.string={flow_title} ({flavor}) by bagaasadit" in stamped
-            assert f"FLOW_FLAVOR={flavor}" in stamped
-            assert f"Version    : {flow_ver_display}" in stamped
-            assert f"Root       : {root_desc}" in stamped
+                subprocess.run(["bash", "-c", cmd], check=True)
+                if have_arm64_tools:
+                    subprocess.run([str(bb_path), "ash", "-n", str(ak_dir / "anykernel.sh")], check=True)
+                stamped = (ak_dir / "anykernel.sh").read_text()
+                banner = (ak_dir / "banner").read_text()
+                assert flow_ver_display in banner
+                assert f"kernel.string={flow_title} ({flavor}) by bagaasadit" in stamped
+                assert f"FLOW_FLAVOR={flavor}" in stamped
+                assert f"Version    : {flow_ver_display}" in stamped
+                assert f"Root       : {root_desc}" in stamped
+                if is_prerelease:
+                    assert "helios" not in stamped.lower(), f"leaked codename in stamped anykernel.sh for {lv}"
+                    assert "helios" not in banner.lower(), f"leaked codename in stamped banner for {lv}"
 
     sh_names = "+".join(s[0] for s in shells)
     extra = ", real magiskboot unpack+cpio test (0/1/2)" if have_arm64_tools else ""
