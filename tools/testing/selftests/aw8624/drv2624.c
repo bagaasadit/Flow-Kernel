@@ -8,6 +8,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #define DRV2624_REG_ID 0x00
@@ -49,6 +50,7 @@
 #define INDEX_NUM 512
 #define INVALID 1
 #define SUCCESS 0
+#define GFP_KERNEL 0
 
 typedef uint8_t u8;
 typedef uint16_t u16;
@@ -198,6 +200,29 @@ static void record_op(int op)
 		op_log[op_count++] = op;
 }
 
+struct firmware {
+	size_t size;
+	const u8 *data;
+};
+static int release_firmware_calls;
+static void release_firmware(const struct firmware *fw)
+{
+	if (fw)
+		release_firmware_calls++;
+}
+static void *kmemdup(const void *src, size_t len, int gfp)
+{
+	void *p;
+
+	(void)gfp;
+	p = malloc(len);
+	if (p)
+		memcpy(p, src, len);
+	return p;
+}
+static void kfree(const void *p) { free((void *)p); }
+static unsigned char *rtp_data;
+static int drv2624_recover(struct drv2624_data *pDRV2624);
 static int drv2624_haptics_playback(struct input_dev *dev, int effect_id, int val);
 
 static ktime_t ns_to_ktime(u64 ns) { return (ktime_t)ns; }
@@ -452,6 +477,7 @@ static int drv2624_enableIRQ(struct drv2624_data *d, unsigned char rtp)
 
 /* EXTRACT drv2624_change_mode */
 /* EXTRACT get_command_str */
+/* EXTRACT drv2624_load_rtp_1 */
 /* EXTRACT drv2624_scale_gain */
 /* EXTRACT drv2624_next_play_gen */
 /* EXTRACT drv2624_calc_rtp_input */
@@ -1003,6 +1029,28 @@ static void rtp_midstream_hook(int ms)
 	} else if (hook_action == 3) {
 		/* Concurrent erase() while effect 25 is streaming */
 		assert(drv2624_haptics_erase(hook_idev, 0) == 0);
+	} else if (hook_action == 4) {
+		/* Concurrent HAPTIC_CMDID_RUN_DIAG while effect 25 is streaming:
+		 * invalidates generation, stops RTP, clears last_play_gen, and
+		 * starts diag (mnVibratorPlaying = YES). get_command_str() must
+		 * exit without writing RTP_INPUT or stopping diag! */
+		struct drv2624_data *d = hook_idev->drvdata;
+		unsigned long flags;
+
+		mutex_lock(&d->lock);
+		spin_lock_irqsave(&hook_idev->event_lock, flags);
+		WRITE_ONCE(d->mbPlayRequested, false);
+		drv2624_next_play_gen(d);
+		spin_unlock_irqrestore(&hook_idev->event_lock, flags);
+		assert(drv2624_stop(d) == 0);
+		d->last_play_gen = 0;
+		WRITE_ONCE(d->mnVibratorPlaying, YES);
+		d->mnWorkMode = DRV2624_DIAG_MODE;
+		mutex_unlock(&d->lock);
+	} else if (hook_action == 5) {
+		/* Trigger I2C failure on the NEXT RTP_INPUT write INSIDE get_command_str() */
+		fail_reg = DRV2624_REG_RTP_INPUT;
+		fail_reg_once = true;
 	}
 }
 
@@ -1043,7 +1091,9 @@ static void test_new_rtp_replay_concurrency_and_bounds(void)
 	init_dev(&d, &idev);
 	build_test_rtp_blob();
 
-	/* 1. parse_rtp.c bounds & NULL cursor safety */
+	/* 1. parse_rtp.c bounds & NULL pointer/cursor safety */
+	assert(pop_running_effect_command(NULL, &val) == -INVALID);
+	assert(pop_running_effect_command(&cmd, NULL) == -INVALID);
 	assert(pop_running_effect_command(&cmd, &val) == -INVALID);
 	assert(rtp_parse(test_rtp_blob, 8) == -INVALID);
 	test_rtp_blob[0] = 0x00;
@@ -1140,15 +1190,84 @@ static void test_new_rtp_replay_concurrency_and_bounds(void)
 	assert(hook_fired == 1 && rtp_log_count == 2 && rtp_log[1] == 0x60);
 	assert(d.mbPlayRequested); /* queued replay ready for next worker run */
 
-	/* 3c. Concurrent erase() mid-stream aborts cleanly */
+	/* 3c. Concurrent erase() mid-stream aborts cleanly without extra drv2624_stop */
 	assert(play_locked(&idev, 0, 1) == 0);
-	rtp_log_count = sleep_ms_count = 0;
+	rtp_log_count = sleep_ms_count = stop_calls = 0;
 	hook_action = 3;
 	hook_fired = 0;
 	usleep_hook = rtp_midstream_hook;
 	haptics_playback_work_routine(&d.haptics_playback_work);
 	usleep_hook = NULL;
 	assert(hook_fired == 1 && rtp_log_count == 2 && d.mnEffectType == 0 && !d.mbPlayRequested);
+	/* 1 stop in work_routine entry + 1 stop in erase(); get_command_str epilogue did NOT double-stop! */
+	assert(stop_calls == 2);
+
+	/* 3d. Concurrent RUN_DIAG preemption mid-stream must NOT be stopped by get_command_str epilogue */
+	assert(upload_periodic(&idev, 25, STRONG_MAGNITUDE, data) == 0);
+	assert(play_locked(&idev, 0, 1) == 0);
+	rtp_log_count = sleep_ms_count = stop_calls = 0;
+	hook_action = 4;
+	hook_fired = 0;
+	usleep_hook = rtp_midstream_hook;
+	haptics_playback_work_routine(&d.haptics_playback_work);
+	usleep_hook = NULL;
+	assert(hook_fired == 1 && rtp_log_count == 2 && rtp_log[1] == 0x60);
+	assert(stop_calls == 2); /* entry stop + diag pre-stop; epilogue skipped stop! */
+	assert(READ_ONCE(d.mnVibratorPlaying) == YES && d.mnWorkMode == DRV2624_DIAG_MODE);
+	d.mnVibratorPlaying = NO;
+
+	/* 3e. I2C write failure INSIDE get_command_str() triggers drv2624_recover & preserves NEW_RTP_MODE */
+	assert(upload_periodic(&idev, 20, STRONG_MAGNITUDE, data) == 0);
+	assert(play_locked(&idev, 0, 1) == 0);
+	rtp_log_count = hw_reset_calls = err_log_count = 0;
+	hook_action = 5;
+	hook_fired = 0;
+	usleep_hook = rtp_midstream_hook;
+	haptics_playback_work_routine(&d.haptics_playback_work);
+	usleep_hook = NULL;
+	assert(hook_fired == 1 && rtp_log_count == 2 && rtp_log[0] == 0 && rtp_log[1] == 0x40);
+	assert(hw_reset_calls == 1 && d.mnWorkMode == DRV2624_NEW_RTP_MODE &&
+	       d.mnVibratorPlaying == NO && d.last_play_gen == 0);
+	/* Replay after mid-stream I2C recovery succeeds cleanly */
+	rtp_log_count = 0;
+	assert(play_locked(&idev, 0, 1) == 0);
+	haptics_playback_work_routine(&d.haptics_playback_work);
+	assert(rtp_log_count == 3 && rtp_log[1] == 0x40 && rtp_log[2] == 0x20);
+
+	/* 3f. drv2624_load_rtp_1() safe reload (larger/smaller sizes, invalid/NULL fw, ASan leak/UAF check) */
+	{
+		unsigned char big_blob[sizeof(test_rtp_blob) + 64];
+		struct firmware fw_small = { .size = sizeof(test_rtp_blob), .data = test_rtp_blob };
+		struct firmware fw_big = { .size = sizeof(big_blob), .data = big_blob };
+		unsigned char bad_hdr[32] = { 0 };
+		struct firmware fw_bad = { .size = sizeof(bad_hdr), .data = bad_hdr };
+
+		memcpy(big_blob, test_rtp_blob, sizeof(test_rtp_blob));
+		memset(big_blob + sizeof(test_rtp_blob), 0, 64);
+
+		release_firmware_calls = 0;
+		drv2624_load_rtp_1(&fw_small, &d);
+		assert(release_firmware_calls == 1 && rtp_data != NULL);
+		assert(rtp_get_effect_duration(20) == 30);
+
+		/* Reloading a LARGER firmware reallocates safely without heap overflow or UAF */
+		drv2624_load_rtp_1(&fw_big, &d);
+		assert(release_firmware_calls == 2 && rtp_data != NULL);
+		assert(rtp_get_effect_duration(25) == 45);
+
+		/* Invalid firmware drops open_rtp and frees both old & new buffers cleanly */
+		drv2624_load_rtp_1(&fw_bad, &d);
+		assert(release_firmware_calls == 3 && rtp_data == NULL);
+		assert(rtp_get_effect_duration(20) == -INVALID);
+
+		/* NULL firmware is handled without crashing */
+		drv2624_load_rtp_1(NULL, &d);
+		assert(release_firmware_calls == 3 && rtp_data == NULL);
+
+		/* Restore valid firmware for stress test, and clean up afterwards */
+		drv2624_load_rtp_1(&fw_small, &d);
+		assert(rtp_data != NULL && rtp_get_effect_duration(20) == 30);
+	}
 
 	/* 4. Multi-threaded pthread concurrency stress test: get_command_str vs upload/set_running_effect_id/erase */
 	{
@@ -1164,6 +1283,9 @@ static void test_new_rtp_replay_concurrency_and_bounds(void)
 		rtp_stress_mode = false;
 	}
 
+	rtp_parse(NULL, 0);
+	kfree(rtp_data);
+	rtp_data = NULL;
 	destroy_dev(&d, &idev);
 }
 

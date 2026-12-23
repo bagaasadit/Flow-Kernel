@@ -25,6 +25,9 @@ int pop_running_effect_command(char *command, int *data)
 {
 	int ret = -INVALID;
 
+	if (!command || !data)
+		return -INVALID;
+
 	spin_lock(&rtp_lock);
 	if (!open_rtp || !instruction_begin ||
 	    !instruction_current || !instruction_end)

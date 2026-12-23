@@ -62,8 +62,9 @@ if [ "$FLOW_FLAVOR" = "BakaSU" ] && [ -f "$SPLITIMG/ramdisk.cpio" ]; then
 	fi;
 fi;
 
-if [ ! -f "$AKHOME/dtb" ] && [ ! -f "$AKHOME/dtb.img" ] && [ -f "$SPLITIMG/kernel" ]; then
-	_prev_kver="";
+_prev_kver="";
+_is_prev_flow=0;
+if [ -f "$SPLITIMG/kernel" ]; then
 	if command -v strings >/dev/null 2>&1; then
 		_prev_kver="$(strings "$SPLITIMG/kernel" 2>/dev/null | grep -m1 -E 'Linux version [0-9]+\.[0-9]+' || true)";
 		if [ -z "$_prev_kver" ] && command -v gzip >/dev/null 2>&1; then
@@ -71,15 +72,29 @@ if [ ! -f "$AKHOME/dtb" ] && [ ! -f "$AKHOME/dtb.img" ] && [ -f "$SPLITIMG/kerne
 		fi;
 	elif command -v grep >/dev/null 2>&1; then
 		_prev_kver="$(grep -a -m1 -E 'Linux version [0-9]+\.[0-9]+' "$SPLITIMG/kernel" 2>/dev/null || true)";
+		if [ -z "$_prev_kver" ] && command -v gzip >/dev/null 2>&1; then
+			_prev_kver="$(gzip -dc "$SPLITIMG/kernel" 2>/dev/null | grep -a -m1 -E 'Linux version [0-9]+\.[0-9]+' || true)";
+		fi;
 	fi;
+	case "$_prev_kver" in
+		*"-Flow-"*) _is_prev_flow=1 ;;
+	esac;
+fi;
+
+if [ ! -f "$AKHOME/dtb" ] && [ ! -f "$AKHOME/dtb.img" ] && [ -n "$_prev_kver" ]; then
 	case "$_prev_kver" in
 		*"-Flow-1."* | *"-Flow-2.0"* | *"-Flow-2.1"* | *"-Flow-2.5-beta"* | *"-Flow-2.5-rc1 "* | *"-Flow-2.5-rc1-"* | *"-Flow-2.5-rc1")
 			ui_print " ";
 			ui_print "  [!] WARNING: Upgrading from pre-Zero-DTB Flow Kernel!";
 			ui_print "      Current boot.img likely holds stale Flow 2.0 DTB";
 			ui_print "      instead of your ROM's stock DTB.";
-			ui_print "      Recommended: restore stock boot.img (or";
-			ui_print "      /sdcard/backup_boot_pre_flow.img), then reflash.";
+			if [ -s /sdcard/backup_boot_pre_flow.img ]; then
+				ui_print "      Recommended: restore stock boot.img (or";
+				ui_print "      /sdcard/backup_boot_pre_flow.img), then reflash.";
+			else
+				ui_print "      Recommended: restore your ROM's stock boot.img";
+				ui_print "      first, then reflash Flow Kernel.";
+			fi;
 			ui_print " ";
 			;;
 	esac;
@@ -87,11 +102,14 @@ fi;
 
 BACKUP_OK=0
 BACKUP_PRESERVED=0
+BACKUP_SKIPPED_FLOW=0
 if mountpoint -q /data; then
 	BOOT_DEV="/dev/block/bootdevice/by-name/boot";
 	[ -e "$BOOT_DEV" ] || BOOT_DEV="/dev/block/by-name/boot";
 	if [ ! -f /sdcard/backup_boot_pre_flow.img ] || [ ! -s /sdcard/backup_boot_pre_flow.img ]; then
-		if [ -e "$BOOT_DEV" ] && dd if="$BOOT_DEV" of=/sdcard/backup_boot_pre_flow.img.tmp bs=1048576 >/dev/null 2>&1 && [ -s /sdcard/backup_boot_pre_flow.img.tmp ] && mv -f /sdcard/backup_boot_pre_flow.img.tmp /sdcard/backup_boot_pre_flow.img >/dev/null 2>&1; then
+		if [ "$_is_prev_flow" = "1" ]; then
+			BACKUP_SKIPPED_FLOW=1;
+		elif [ -e "$BOOT_DEV" ] && dd if="$BOOT_DEV" of=/sdcard/backup_boot_pre_flow.img.tmp bs=1048576 >/dev/null 2>&1 && [ -s /sdcard/backup_boot_pre_flow.img.tmp ] && mv -f /sdcard/backup_boot_pre_flow.img.tmp /sdcard/backup_boot_pre_flow.img >/dev/null 2>&1; then
 			sync;
 			BACKUP_OK=1;
 		else
@@ -115,6 +133,8 @@ if mountpoint -q /data; then
 		ui_print "  • Preserving existing pre-Flow backup .. OK";
 	elif [ "$BACKUP_OK" = "1" ]; then
 		ui_print "  • Backing up pre-Flow image .. OK";
+	elif [ "$BACKUP_SKIPPED_FLOW" = "1" ]; then
+		ui_print "  • Current boot is already Flow Kernel; skipped pre-Flow backup";
 	else
 		ui_print "  [!] Pre-Flow backup failed; proceeding...";
 	fi;

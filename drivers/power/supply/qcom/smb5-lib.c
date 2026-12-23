@@ -2996,11 +2996,32 @@ int smblib_set_prop_battery_charging_enabled(struct smb_charger *chg,
 	disable = !val->intval;
 	prev = is_client_vote_enabled(chg->chg_disable_votable, USER_VOTER);
 
-	rc = vote(chg->chg_disable_votable, USER_VOTER, disable, 0);
-	if (rc < 0) {
-		smblib_err(chg, "Couldn't %s charging rc=%d\n",
-			   disable ? "disable" : "enable", rc);
-		return rc;
+	if (!chg->cp_disable_votable)
+		chg->cp_disable_votable = find_votable("CP_DISABLE");
+
+	if (disable) {
+		if (chg->cp_disable_votable)
+			vote(chg->cp_disable_votable, BATT_CHG_DISABLE_VOTER,
+			     true, 0);
+		rc = vote(chg->chg_disable_votable, USER_VOTER, true, 0);
+		if (rc < 0) {
+			if (chg->cp_disable_votable && !prev)
+				vote(chg->cp_disable_votable,
+				     BATT_CHG_DISABLE_VOTER, false, 0);
+			smblib_err(chg, "Couldn't disable charging rc=%d\n",
+				   rc);
+			return rc;
+		}
+	} else {
+		rc = vote(chg->chg_disable_votable, USER_VOTER, false, 0);
+		if (rc < 0) {
+			smblib_err(chg, "Couldn't enable charging rc=%d\n",
+				   rc);
+			return rc;
+		}
+		if (chg->cp_disable_votable)
+			vote(chg->cp_disable_votable, BATT_CHG_DISABLE_VOTER,
+			     false, 0);
 	}
 
 	if (prev != disable && chg->batt_psy)

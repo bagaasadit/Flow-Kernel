@@ -448,6 +448,8 @@ def run_anykernel_tests() -> None:
             assert not any(e.startswith("dd:") for e in events), events
 
             # 6c. P2 stale-DTB / pre-Zero-DTB Flow upgrade warning (raw + gzipped + format string ahead of banner)
+            # Also verifies P1+P2 interaction: upgrading from Flow 2.0 without an existing backup must NOT poison
+            # /sdcard/backup_boot_pre_flow.img with Flow 2.0's stale-DTB boot image!
             for tag, prev_k in (
                 ("flow20", b"\x00Linux version %s (%s)\x00junk\x00Linux version 5.15.207-Flow-2.0-Aphelion (bagaasadit@android-build) #1 SMP\x00"),
                 ("flow124", b"\x00Linux version 5.15.207-Flow-1.2.4 (bagaasadit@android-build) #1 SMP\x00"),
@@ -456,31 +458,54 @@ def run_anykernel_tests() -> None:
                 ("flow25rc1", b"\x00Linux version 5.15.207-Flow-2.5-rc1 (bagaasadit@android-build) #1 SMP\x00"),
                 ("flow20_gz", gzip.compress(b"\x00Linux version %s (%s)\x00Linux version 5.15.207-Flow-2.0-Aphelion (bagaasadit@android-build)\x00")),
             ):
-                rc, ui, events, _ = run_anykernel_case(
-                    tmp_root, f"{sh_label}_p2_warn_{tag}", prev_kernel_bytes=prev_k, shell_cmd=sh_cmd
+                rc, ui, events, sd = run_anykernel_case(
+                    tmp_root, f"{sh_label}_p2_warn_{tag}", prev_kernel_bytes=prev_k,
+                    boot_dev_bytes=b"STALE_FLOW_2_0_BOOT", shell_cmd=sh_cmd
                 )
                 assert rc == 0, f"{tag}: {ui}"
                 assert "flash_boot" in events
                 assert "WARNING: Upgrading from pre-Zero-DTB Flow Kernel!" in ui, f"{tag}: {ui}"
                 assert "stock boot.img" in ui, f"{tag}: {ui}"
+                assert "backup_boot_pre_flow.img" not in ui, f"{tag} falsely cited absent backup: {ui}"
+                assert not (sd / "backup_boot_pre_flow.img").exists(), f"{tag} poisoned pre-Flow backup!"
+                assert "Current boot is already Flow Kernel; skipped pre-Flow backup" in ui, f"{tag}: {ui}"
+                assert "Done. Backup saved" not in ui, f"{tag}: {ui}"
+
+            # 6c2. P2 upgrade from Flow 2.0 WITH preexisting stock backup: preserves it & cites it in warning
+            rc, ui, events, sd = run_anykernel_case(
+                tmp_root, f"{sh_label}_p2_warn_with_backup",
+                prev_kernel_bytes=b"\x00Linux version 5.15.207-Flow-2.0-Aphelion (bagaasadit@android-build) #1 SMP\x00",
+                preexisting_boot_backup=b"GENUINE_STOCK_BOOT",
+                boot_dev_bytes=b"STALE_FLOW_2_0_BOOT",
+                shell_cmd=sh_cmd,
+            )
+            assert rc == 0, ui
+            assert "WARNING: Upgrading from pre-Zero-DTB Flow Kernel!" in ui
+            assert "backup_boot_pre_flow.img" in ui
+            assert "Preserving existing pre-Flow backup .. OK" in ui
+            assert (sd / "backup_boot_pre_flow.img").read_bytes() == b"GENUINE_STOCK_BOOT"
 
             # 6d. P2 zero false positives on stock ROM, Flow 2.5-rc2+, rc10, Helios, and non-Zero-DTB zip
-            for tag, prev_k, inc_dtb in (
-                ("stock", b"\x00Linux version %s (%s)\x00Linux version 4.14.355-Infinity-X (builder@host) #1 SMP\x00", False),
-                ("flow25rc2", b"\x00Linux version 5.15.207-Flow-2.5-rc2 (bagaasadit@android-build) #1 SMP\x00", False),
-                ("flow25rc8", b"\x00Linux version 5.15.207-Flow-2.5-rc8 (bagaasadit@android-build) #1 SMP\x00", False),
-                ("flow25rc9", b"\x00Linux version 5.15.207-Flow-2.5-rc9 (bagaasadit@android-build) #1 SMP\x00", False),
-                ("flow25rc10", b"\x00Linux version 5.15.207-Flow-2.5-rc10 (bagaasadit@android-build) #1 SMP\x00", False),
-                ("flow25helios", b"\x00Linux version 5.15.207-Flow-2.5-Helios (bagaasadit@android-build) #1 SMP\x00", False),
-                ("with_dtb", b"\x00Linux version 5.15.207-Flow-2.0-Aphelion (bagaasadit@android-build) #1 SMP\x00", True),
+            for tag, prev_k, inc_dtb, expect_backup in (
+                ("stock", b"\x00Linux version %s (%s)\x00Linux version 4.14.355-Infinity-X (builder@host) #1 SMP\x00", False, True),
+                ("flow25rc2", b"\x00Linux version 5.15.207-Flow-2.5-rc2 (bagaasadit@android-build) #1 SMP\x00", False, False),
+                ("flow25rc8", b"\x00Linux version 5.15.207-Flow-2.5-rc8 (bagaasadit@android-build) #1 SMP\x00", False, False),
+                ("flow25rc9", b"\x00Linux version 5.15.207-Flow-2.5-rc9 (bagaasadit@android-build) #1 SMP\x00", False, False),
+                ("flow25rc10", b"\x00Linux version 5.15.207-Flow-2.5-rc10 (bagaasadit@android-build) #1 SMP\x00", False, False),
+                ("flow25helios", b"\x00Linux version 5.15.207-Flow-2.5-Helios (bagaasadit@android-build) #1 SMP\x00", False, False),
+                ("with_dtb", b"\x00Linux version 5.15.207-Flow-2.0-Aphelion (bagaasadit@android-build) #1 SMP\x00", True, False),
             ):
-                rc, ui, events, _ = run_anykernel_case(
+                rc, ui, events, sd = run_anykernel_case(
                     tmp_root, f"{sh_label}_p2_clean_{tag}",
                     prev_kernel_bytes=prev_k, include_dtb=inc_dtb, shell_cmd=sh_cmd
                 )
                 assert rc == 0, f"{tag}: {ui}"
                 assert "flash_boot" in events
                 assert "WARNING: Upgrading from pre-Zero-DTB Flow Kernel!" not in ui, f"{tag}: {ui}"
+                if expect_backup:
+                    assert (sd / "backup_boot_pre_flow.img").read_bytes() == b"STOCK_BOOT_IMAGE", tag
+                else:
+                    assert not (sd / "backup_boot_pre_flow.img").exists(), f"{tag} should not save Flow boot as pre-Flow"
 
             # 7. Vanilla allows rc=1 and rc=2
             for code in (1, 2):

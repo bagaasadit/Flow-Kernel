@@ -65,7 +65,7 @@ static void drv2624_set_mode_reg(struct drv2624_data *pDRV2624, char WorkMode);
 static void get_command_str(struct drv2624_data *pDRV2624, u32 generation)
 {
 	char command = 0;
-	int nResult;
+	int nResult = 0;
 	int pop_result = 1;
 	int data;
 
@@ -102,8 +102,17 @@ static void get_command_str(struct drv2624_data *pDRV2624, u32 generation)
 	__func__, pop_result, pDRV2624->mnVibratorPlaying);
 
 	mutex_lock(&pDRV2624->lock);
-	drv2624_stop(pDRV2624);
-	pDRV2624->last_play_gen = 0;
+	if (pDRV2624->last_play_gen == generation) {
+		int stop_rc = drv2624_stop(pDRV2624);
+
+		pDRV2624->last_play_gen = 0;
+		if (nResult < 0 || stop_rc < 0) {
+			dev_err(pDRV2624->dev,
+				"%s: RTP stream failed (w=%d, stop=%d), resetting controller\n",
+				__func__, nResult, stop_rc);
+			drv2624_recover(pDRV2624);
+		}
+	}
 	mutex_unlock(&pDRV2624->lock);
 }
 
@@ -351,7 +360,7 @@ static int drv2624_stop(struct drv2624_data *pDRV2624)
 		return 0;
 	}
 #endif
-	if (pDRV2624->mnVibratorPlaying == YES) {
+	if (READ_ONCE(pDRV2624->mnVibratorPlaying) == YES) {
 		if (pDRV2624->mbIRQUsed)
 			drv2624_disableIRQ(pDRV2624);
 		if (hrtimer_active(&pDRV2624->haptics_timer))
@@ -1108,7 +1117,7 @@ static int drv2624_playEffect(struct drv2624_data *pDRV2624)
 		goto end;
 	}
 	dev_dbg(pDRV2624->dev, "effects start\n");
-	pDRV2624->mnVibratorPlaying = YES;
+	WRITE_ONCE(pDRV2624->mnVibratorPlaying, YES);
 	if (!pDRV2624->mbIRQUsed) {
 		drv2624_queue_work(pDRV2624, &pDRV2624->vibrator_work);
 	}
@@ -1353,34 +1362,34 @@ static void drv2624_firmware_load(const struct firmware *fw, void *context)
 static void drv2624_load_rtp_1(const struct firmware *fw, void *context)
 {
 	struct drv2624_data *pDRV2624 = context;
-	unsigned int size = 0;
-	unsigned char *pBuf = NULL;
+	unsigned char *pBuf = NULL, *old_rtp;
 	int nResult = 0;
+
 	mutex_lock(&pDRV2624->lock);
-	if (fw != NULL) {
-		size = fw->size;
-				if (rtp_data == NULL) {
-			rtp_data = kmalloc(fw->size, GFP_KERNEL);
-			dev_dbg(pDRV2624->dev, "%s, init rtp_data = %p\n", __func__, rtp_data);
-			if (rtp_data == NULL) {
-				dev_err(pDRV2624->dev,
-					"%s, %u Error allocating memory!!\n", __func__,
-					__LINE__);
-				goto EXIT;
-			}
+	if (fw != NULL && fw->size > 0 && fw->size <= UINT_MAX) {
+		pBuf = kmemdup(fw->data, fw->size, GFP_KERNEL);
+		if (pBuf == NULL) {
+			dev_err(pDRV2624->dev,
+				"%s, %u Error allocating memory!!\n", __func__,
+				__LINE__);
+			goto EXIT;
 		}
-		pBuf = rtp_data;
-		memset(rtp_data, 0, fw->size);
-		memcpy(pBuf, fw->data, fw->size);
-		nResult = rtp_parse(pBuf, size);
+		old_rtp = rtp_data;
+		nResult = rtp_parse(pBuf, (unsigned int)fw->size);
 		if (nResult < 0) {
+			rtp_data = NULL;
+			kfree(pBuf);
 			dev_err(pDRV2624->dev, "%s, rtp parse failed\n",
 				__func__);
+		} else {
+			rtp_data = pBuf;
 		}
-		dev_dbg(pDRV2624->dev, "%s, size = %d\n", __func__, size);
-	} else
+		kfree(old_rtp);
+		dev_dbg(pDRV2624->dev, "%s, size = %zu\n", __func__, fw->size);
+	} else {
 		dev_err(pDRV2624->dev, "%s, ERROR!! firmware not found\n",
 			__func__);
+	}
 EXIT:
 	mutex_unlock(&pDRV2624->lock);
 	release_firmware(fw);
@@ -1552,7 +1561,18 @@ static ssize_t drv2624_file_write(struct file *filp, const char *buff,
 				__func__, (unsigned long)len);
 		break;
 	case HAPTIC_CMDID_RUN_DIAG:
+		if (pDRV2624->input_dev) {
+			unsigned long flags;
+
+			spin_lock_irqsave(&pDRV2624->input_dev->event_lock,
+					  flags);
+			WRITE_ONCE(pDRV2624->mbPlayRequested, false);
+			drv2624_next_play_gen(pDRV2624);
+			spin_unlock_irqrestore(&pDRV2624->input_dev->event_lock,
+					       flags);
+		}
 		nResult = drv2624_stop(pDRV2624);
+		pDRV2624->last_play_gen = 0;
 		if (nResult < 0)
 			break;
 		nResult = dev_run_diagnostics(pDRV2624);
@@ -1560,7 +1580,18 @@ static ssize_t drv2624_file_write(struct file *filp, const char *buff,
 			drv2624_enableIRQ(pDRV2624, NO);
 		break;
 	case HAPTIC_CMDID_RUN_CALIBRATION:
+		if (pDRV2624->input_dev) {
+			unsigned long flags;
+
+			spin_lock_irqsave(&pDRV2624->input_dev->event_lock,
+					  flags);
+			WRITE_ONCE(pDRV2624->mbPlayRequested, false);
+			drv2624_next_play_gen(pDRV2624);
+			spin_unlock_irqrestore(&pDRV2624->input_dev->event_lock,
+					       flags);
+		}
 		nResult = drv2624_stop(pDRV2624);
+		pDRV2624->last_play_gen = 0;
 		if (nResult < 0)
 			break;
 		nResult = dev_auto_calibrate(pDRV2624);
@@ -1895,7 +1926,7 @@ static void haptics_playback_work_routine(struct work_struct *work)
 		nResult = drv2624_set_go_bit(pDRV2624, GO);
 		if (nResult < 0)
 			break;
-		pDRV2624->mnVibratorPlaying = YES;
+		WRITE_ONCE(pDRV2624->mnVibratorPlaying, YES);
 		if (pDRV2624->mbIRQUsed)
 			nResult = drv2624_enableIRQ(pDRV2624, YES);
 		break;
@@ -2604,6 +2635,9 @@ static int drv2624_i2c_remove(struct i2c_client *client)
 	cancel_work_sync(&pDRV2624->haptics_playback_work);
 	cancel_work_sync(&pDRV2624->haptics_set_gain_work);
 	cancel_work_sync(&pDRV2624->vibrator_work);
+	rtp_parse(NULL, 0);
+	kfree(rtp_data);
+	rtp_data = NULL;
 	if (pDRV2624->work_queue)
 		destroy_workqueue(pDRV2624->work_queue);
 	mutex_destroy(&pDRV2624->lock);

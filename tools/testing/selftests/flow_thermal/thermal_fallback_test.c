@@ -373,6 +373,7 @@ static struct power_supply mock_batt_psy = { .desc = &mock_batt_desc };
 #define DEFAULT_VOTER		"DEFAULT_VOTER"
 #define THERMAL_DAEMON_VOTER	"THERMAL_DAEMON_VOTER"
 #define JEITA_ARB_VOTER		"JEITA_ARB_VOTER"
+#define BATT_CHG_DISABLE_VOTER	"BATT_CHG_DISABLE_VOTER"
 #define CHARGING_ENABLE_CMD_REG	0x1042
 #define CHARGING_ENABLE_CMD_BIT	BIT(0)
 #define MOCK_VOTABLE_MAX_CLIENTS 16
@@ -393,12 +394,50 @@ struct votable {
 
 struct smb_charger {
 	struct votable *chg_disable_votable;
+	struct votable *cp_disable_votable;
 	struct power_supply *batt_psy;
 };
 
 static u8 mock_hw_chg_enable_reg;
 static int mock_hw_write_rc;
+static bool mock_cp_present;
+static bool mock_hw_cp_switcher_en;
+static int mock_cp_vote_rc;
+static int mock_chg_op_log[16];
+static int mock_chg_op_count;
+#define MOCK_OP_MAIN_DIS	1
+#define MOCK_OP_MAIN_EN		2
+#define MOCK_OP_CP_DIS		3
+#define MOCK_OP_CP_EN		4
+static struct votable mock_cp_disable_votable;
 static struct smb_charger mock_chg;
+
+static void mock_record_chg_op(int op)
+{
+	if (mock_chg_op_count < (int)(sizeof(mock_chg_op_log) /
+				      sizeof(mock_chg_op_log[0])))
+		mock_chg_op_log[mock_chg_op_count++] = op;
+}
+
+static struct votable *find_votable(const char *name)
+{
+	if (mock_cp_present && name && strcmp(name, "CP_DISABLE") == 0)
+		return &mock_cp_disable_votable;
+	return NULL;
+}
+
+static int mock_cp_disable_vote_cb(struct votable *v, void *data,
+				   int disable, const char *client)
+{
+	(void)v;
+	(void)data;
+	(void)client;
+	if (mock_cp_vote_rc)
+		return mock_cp_vote_rc;
+	mock_hw_cp_switcher_en = !disable;
+	mock_record_chg_op(disable ? MOCK_OP_CP_DIS : MOCK_OP_CP_EN);
+	return 0;
+}
 
 static void power_supply_changed(struct power_supply *psy)
 {
@@ -414,6 +453,8 @@ static int smblib_masked_write(struct smb_charger *chg, u32 reg, u8 mask, u8 val
 		return mock_hw_write_rc;
 	mock_hw_chg_enable_reg = (u8)((mock_hw_chg_enable_reg & ~mask) |
 				      (val & mask));
+	mock_record_chg_op((mock_hw_chg_enable_reg & CHARGING_ENABLE_CMD_BIT) ?
+			   MOCK_OP_MAIN_EN : MOCK_OP_MAIN_DIS);
 	return 0;
 }
 
@@ -982,15 +1023,27 @@ static void reset_test_env(void)
 
 	mock_hw_chg_enable_reg = 0;
 	mock_hw_write_rc = 0;
+	mock_cp_present = true;
+	mock_hw_cp_switcher_en = false;
+	mock_cp_vote_rc = 0;
+	mock_chg_op_count = 0;
 	memset(&mock_chg_disable_votable, 0, sizeof(mock_chg_disable_votable));
 	mock_chg_disable_votable.name = "CHG_DISABLE";
 	mock_chg_disable_votable.callback = smblib_chg_disable_vote_callback;
 	mock_chg_disable_votable.data = &mock_chg;
+	memset(&mock_cp_disable_votable, 0, sizeof(mock_cp_disable_votable));
+	mock_cp_disable_votable.name = "CP_DISABLE";
+	mock_cp_disable_votable.callback = mock_cp_disable_vote_cb;
+	mock_cp_disable_votable.data = &mock_chg;
 	mock_chg.chg_disable_votable = &mock_chg_disable_votable;
+	mock_chg.cp_disable_votable = NULL;
 	mock_chg.batt_psy = &mock_batt_psy;
 	assert(vote(mock_chg.chg_disable_votable, DEFAULT_VOTER, false, 0) == 0);
 	assert((mock_hw_chg_enable_reg & CHARGING_ENABLE_CMD_BIT) ==
 	       CHARGING_ENABLE_CMD_BIT);
+	/* Simulate 33W PPS Charge Pump actively enabled by hvdcp_opti (CP_ENABLE=1 -> USER_VOTER=false) */
+	assert(vote(&mock_cp_disable_votable, USER_VOTER, false, 0) == 0);
+	assert(mock_hw_cp_switcher_en == true);
 
 	mock_num_cdevs = 0;
 }
@@ -1045,12 +1098,28 @@ static int mock_cdev_set_cur(struct thermal_cooling_device *cdev,
 	cdev->mock_cur_state = state;
 	/*
 	 * Emulate real qpnp-smb5 smblib_set_prop_system_temp_level():
-	 * - Entering lvl max votes chg_disable_votable(THERMAL_DAEMON_VOTER, true).
-	 * - Any lower level votes chg_disable_votable(THERMAL_DAEMON_VOTER, false).
+	 * - Entering lvl max votes cp_disable_votable & chg_disable_votable
+	 *   (THERMAL_DAEMON_VOTER, true).
+	 * - Any lower level votes chg_disable_votable & cp_disable_votable
+	 *   (THERMAL_DAEMON_VOTER, false).
 	 */
-	if (strcmp(cdev->type, "battery") == 0 && cdev->mock_max_state > 0)
-		vote(mock_chg.chg_disable_votable, THERMAL_DAEMON_VOTER,
-		     state == cdev->mock_max_state, 0);
+	if (strcmp(cdev->type, "battery") == 0 && cdev->mock_max_state > 0) {
+		if (state == cdev->mock_max_state) {
+			if (!mock_chg.cp_disable_votable)
+				mock_chg.cp_disable_votable = find_votable("CP_DISABLE");
+			if (mock_chg.cp_disable_votable)
+				vote(mock_chg.cp_disable_votable, THERMAL_DAEMON_VOTER,
+				     true, 0);
+			vote(mock_chg.chg_disable_votable, THERMAL_DAEMON_VOTER,
+			     true, 0);
+		} else {
+			vote(mock_chg.chg_disable_votable, THERMAL_DAEMON_VOTER,
+			     false, 0);
+			if (mock_chg.cp_disable_votable)
+				vote(mock_chg.cp_disable_votable, THERMAL_DAEMON_VOTER,
+				     false, 0);
+		}
+	}
 	return 0;
 }
 
@@ -1889,10 +1958,11 @@ static void test_c1_c2_thermal_pause_flow_engine_coexistence(void)
 	mock_usr_temp = 36000;
 	mock_batt_temp_decic = 466; /* 46.6 C -> thermal emergency pause */
 
-	/* C1: thermal pause clears hardware bit while charging_enabled stays 1 */
+	/* C1: thermal pause clears hardware bit AND disables 33W PPS CP while charging_enabled stays 1 */
 	assert(flow_chg_eval_once(fb) == true);
 	assert(batt.mock_cur_state == 16);
 	assert(!mock_hw_charging_enabled());
+	assert(!mock_hw_cp_switcher_en);
 	assert(mock_user_get_charging_enabled() == 1);
 
 	/* Flow-Engine (want_charge=1) sees charging_enabled==1 -> no write needed;
@@ -1900,6 +1970,7 @@ static void test_c1_c2_thermal_pause_flow_engine_coexistence(void)
 	changed_before = mock_batt_psy_changed_calls;
 	assert(mock_user_set_charging_enabled(1) == 0);
 	assert(!mock_hw_charging_enabled());
+	assert(!mock_hw_cp_switcher_en);
 	assert(mock_user_get_charging_enabled() == 1);
 	assert(mock_batt_psy_changed_calls == changed_before); /* no redundant uevent */
 
@@ -1910,21 +1981,27 @@ static void test_c1_c2_thermal_pause_flow_engine_coexistence(void)
 	assert(mock_batt_psy_changed_calls == changed_before + 1);
 	assert(mock_user_get_charging_enabled() == 0);
 	assert(!mock_hw_charging_enabled());
+	assert(!mock_hw_cp_switcher_en);
+	/* CP_DISABLE's USER_VOTER (owned by hvdcp_opti / CP_ENABLE) must NOT be clobbered! */
+	assert(!is_client_vote_enabled(&mock_cp_disable_votable, USER_VOTER));
+	assert(is_client_vote_enabled(&mock_cp_disable_votable, BATT_CHG_DISABLE_VOTER));
 
 	/* flow_thermal_fallback sees charging_enabled==0 even while holding_pause,
-	 * immediately drops lvl 16->0 (releasing usb_icl/fcc for Bypass Gaming),
-	 * while USER_VOTER keeps hardware CHARGING_ENABLE_CMD_BIT == 0! */
+	 * immediately drops lvl 16->0 (releasing usb_icl/fcc AND THERMAL_DAEMON_VOTER on CP),
+	 * while USER_VOTER + BATT_CHG_DISABLE_VOTER keep BOTH main buck AND 33W PPS CP OFF! */
 	assert(flow_chg_eval_once(fb) == false);
 	assert(batt.mock_cur_state == 0);
 	assert(fb->arb.owns_vote == false);
 	assert(mock_user_get_charging_enabled() == 0);
-	assert(!mock_hw_charging_enabled()); /* C2: NEVER resumes charging! */
+	assert(!mock_hw_charging_enabled()); /* C2: NEVER resumes main charging! */
+	assert(!mock_hw_cp_switcher_en);     /* C2 33W PPS: NEVER resumes Charge Pump! */
 
 	/* Redundant write of 0 does not spam power_supply_changed */
 	changed_before = mock_batt_psy_changed_calls;
 	assert(mock_user_set_charging_enabled(0) == 0);
 	assert(mock_batt_psy_changed_calls == changed_before);
 	assert(!mock_hw_charging_enabled());
+	assert(!mock_hw_cp_switcher_en);
 
 	/* Turn Bypass OFF while battery is STILL at 46.6 C:
 	 * Flow-Engine writes 1 -> power_supply_changed wakes fallback ->
@@ -1936,12 +2013,43 @@ static void test_c1_c2_thermal_pause_flow_engine_coexistence(void)
 	assert(flow_chg_eval_once(fb) == true);
 	assert(batt.mock_cur_state == 16);
 	assert(!mock_hw_charging_enabled());
+	assert(!mock_hw_cp_switcher_en);
 
-	/* Cool down to 44.5 C -> drops to stage 4 (lvl 14), hardware resumes */
+	/* Cool down to 44.5 C -> drops to stage 4 (lvl 14), main & CP resume */
 	mock_batt_temp_decic = 445;
 	assert(flow_chg_eval_once(fb) == true);
 	assert(batt.mock_cur_state == 14);
 	assert(mock_hw_charging_enabled());
+	assert(mock_hw_cp_switcher_en);
+
+	/* Direct 33W PPS Bypass toggle ordering: CP disabled before main buck,
+	 * and main buck enabled before CP re-enabled. */
+	mock_chg_op_count = 0;
+	assert(mock_user_set_charging_enabled(0) == 0);
+	assert(!mock_hw_charging_enabled() && !mock_hw_cp_switcher_en);
+	assert(mock_chg_op_count == 2 &&
+	       mock_chg_op_log[0] == MOCK_OP_CP_DIS &&
+	       mock_chg_op_log[1] == MOCK_OP_MAIN_DIS);
+
+	mock_chg_op_count = 0;
+	assert(mock_user_set_charging_enabled(1) == 0);
+	assert(mock_hw_charging_enabled() && mock_hw_cp_switcher_en);
+	assert(mock_chg_op_count == 2 &&
+	       mock_chg_op_log[0] == MOCK_OP_MAIN_EN &&
+	       mock_chg_op_log[1] == MOCK_OP_CP_EN);
+
+	/* smb1398 -EAGAIN (suspend/early probe) on CP_DISABLE must NOT fail charging_enabled */
+	mock_cp_vote_rc = -EAGAIN;
+	assert(mock_user_set_charging_enabled(0) == 0);
+	assert(!mock_hw_charging_enabled());
+	assert(is_client_vote_enabled(&mock_cp_disable_votable, BATT_CHG_DISABLE_VOTER));
+	assert(mock_user_set_charging_enabled(1) == 0);
+	assert(mock_hw_charging_enabled());
+	assert(!is_client_vote_enabled(&mock_cp_disable_votable, BATT_CHG_DISABLE_VOTER));
+	mock_cp_vote_rc = 0;
+	/* Resync mock_hw_cp_switcher_en after -EAGAIN suppressed callback */
+	assert(mock_cp_disable_vote_cb(&mock_cp_disable_votable, &mock_chg, 0, NULL) == 0);
+	assert(mock_hw_cp_switcher_en);
 
 	/* C2 with PCB 50.0 C pause + external thermal-engine holding lvl 16:
 	 * user writes 0 mid-pause, then external drops lvl 16->0 -> stays disabled */
@@ -1982,8 +2090,19 @@ static void test_c1_c2_thermal_pause_flow_engine_coexistence(void)
 	mock_hw_write_rc = -EIO;
 	assert(mock_user_set_charging_enabled(0) == -EIO);
 	assert(mock_batt_psy_changed_calls == changed_before);
+	/* Failed disable rolled back BATT_CHG_DISABLE_VOTER on CP_DISABLE */
+	assert(!is_client_vote_enabled(&mock_cp_disable_votable, BATT_CHG_DISABLE_VOTER));
+	assert(mock_hw_cp_switcher_en);
 	mock_hw_write_rc = 0;
 	assert(mock_user_set_charging_enabled(1) == 0);
+
+	/* 18W device without CP_DISABLE votable (find_votable returns NULL) */
+	mock_cp_present = false;
+	mock_chg.cp_disable_votable = NULL;
+	assert(mock_user_set_charging_enabled(0) == 0);
+	assert(!mock_hw_charging_enabled() && mock_chg.cp_disable_votable == NULL);
+	assert(mock_user_set_charging_enabled(1) == 0);
+	assert(mock_hw_charging_enabled());
 
 	{
 		struct smb_charger no_votable = { 0 };

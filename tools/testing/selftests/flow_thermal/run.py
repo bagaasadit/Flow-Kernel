@@ -138,6 +138,12 @@ def run_build_wiring_checks() -> None:
     assert "vote(chg->chg_disable_votable, USER_VOTER" in set_fn, (
         "smblib_set_prop_battery_charging_enabled must vote USER_VOTER on chg_disable_votable"
     )
+    assert "vote(chg->cp_disable_votable, BATT_CHG_DISABLE_VOTER" in set_fn, (
+        "smblib_set_prop_battery_charging_enabled must vote dedicated BATT_CHG_DISABLE_VOTER on cp_disable_votable"
+    )
+    assert "vote(chg->cp_disable_votable, USER_VOTER" not in set_fn, (
+        "smblib_set_prop_battery_charging_enabled must NOT clobber smb1390/smb1398 CP_ENABLE USER_VOTER"
+    )
     assert "CHARGING_ENABLE_CMD_REG" not in set_fn, (
         "smblib_set_prop_battery_charging_enabled must not bypass chg_disable_votable"
     )
