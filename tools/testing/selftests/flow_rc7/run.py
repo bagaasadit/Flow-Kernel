@@ -127,17 +127,21 @@ def run_anykernel_case(
     boot_dev_bytes: bytes = b"STOCK_BOOT_IMAGE",
     dtbo_dev_bytes: bytes = b"STOCK_DTBO_IMAGE",
     include_dtbo: bool = False,
+    include_dtb: bool = False,
     dd_fail_boot: bool = False,
     dd_zero_boot: bool = False,
+    split_boot_fail: bool = False,
     magiskboot_rc: int = 0,
     has_ramdisk: bool = True,
+    prev_kernel_bytes: bytes | None = None,
+    shared_sdcard: Path | None = None,
     shell_cmd: list[str] | None = None,
 ) -> tuple[int, str, list[str], Path]:
     case_dir = tmp_root / case_name
     akhome = case_dir / "ak"
     tools_dir = akhome / "tools"
     split_dir = akhome / "split_img"
-    sdcard = case_dir / "sdcard"
+    sdcard = shared_sdcard if shared_sdcard is not None else (case_dir / "sdcard")
     devblock = case_dir / "devblock"
     stub_bin = case_dir / "bin"
     for d in (tools_dir, split_dir, sdcard, devblock, stub_bin):
@@ -156,8 +160,12 @@ def run_anykernel_case(
         (sdcard / "backup_dtbo_pre_flow.img").write_bytes(preexisting_dtbo_backup)
     if include_dtbo:
         (akhome / "dtbo.img").write_bytes(b"NEW_DTBO")
+    if include_dtb:
+        (akhome / "dtb").write_bytes(b"NEW_DTB")
     if has_ramdisk:
         (split_dir / "ramdisk.cpio").write_bytes(b"CPIO")
+    if prev_kernel_bytes is not None:
+        (split_dir / "kernel").write_bytes(prev_kernel_bytes)
 
     # Stub ak3-core.sh
     (tools_dir / "ak3-core.sh").write_text(
@@ -167,7 +175,7 @@ BIN="{tools_dir}"
 SPLITIMG="{split_dir}"
 ui_print() {{ printf '%s\\n' "$@" >> "{ui_file}"; }}
 abort() {{ printf 'ABORT: %s\\n' "$@" >> "{ui_file}"; echo "abort" >> "{log_file}"; exit 1; }}
-split_boot() {{ echo "split_boot" >> "{log_file}"; return 0; }}
+split_boot() {{ echo "split_boot" >> "{log_file}"; return {1 if split_boot_fail else 0}; }}
 flash_boot() {{ echo "flash_boot" >> "{log_file}"; return 0; }}
 flash_generic() {{ echo "flash_generic:$1" >> "{log_file}"; return 0; }}
 """
@@ -322,14 +330,18 @@ def run_anykernel_tests() -> None:
         tmp_root = Path(tmp)
 
         for sh_label, sh_cmd in shells:
-            # 1. First flash creates stock backup and syncs after flash_boot
+            # 1. First flash verifies split_boot -> magiskboot -> backup -> flash_boot -> sync ordering
             rc, ui, events, sd = run_anykernel_case(tmp_root, f"{sh_label}_first_flash", shell_cmd=sh_cmd)
             assert rc == 0, ui
             assert (sd / "backup_boot_pre_flow.img").read_bytes() == b"STOCK_BOOT_IMAGE"
             assert not (sd / "backup_boot_pre_flow.img.tmp").exists()
             assert "Backing up pre-Flow image .. OK" in ui
             assert "flash_boot" in events
+            sb_idx = events.index("split_boot")
+            mb_idx = next(i for i, e in enumerate(events) if e.startswith("magiskboot:"))
+            dd_idx = next(i for i, e in enumerate(events) if e.startswith("dd:"))
             fb_idx = events.index("flash_boot")
+            assert sb_idx < mb_idx < dd_idx < fb_idx, events
             assert fb_idx + 1 < len(events) and events[fb_idx + 1] == "sync", events
 
             # 2. Second flash preserves existing stock backup (never overwrites!)
@@ -385,29 +397,90 @@ def run_anykernel_tests() -> None:
             fb_idx = events.index("flash_boot")
             assert events[fb_idx + 1] == "sync", events
 
-            # 4. BakaSU aborts on magiskboot cpio test rc=1 (Magisk)
-            rc, ui, events, _ = run_anykernel_case(
-                tmp_root, f"{sh_label}_bakasu_rc1", flavor="BakaSU", magiskboot_rc=1, shell_cmd=sh_cmd
+            # 4. BakaSU aborts on magiskboot cpio test rc=1 (Magisk) BEFORE writing any backup (P1)
+            rc, ui, events, sd = run_anykernel_case(
+                tmp_root, f"{sh_label}_bakasu_rc1", flavor="BakaSU", magiskboot_rc=1,
+                boot_dev_bytes=b"MAGISK_POISONED_BOOT", shell_cmd=sh_cmd
             )
             assert rc != 0
             assert "flash_boot" not in events
+            assert not (sd / "backup_boot_pre_flow.img").exists()
+            assert not (sd / "backup_boot_pre_flow.img.tmp").exists()
+            assert not any(e.startswith("dd:") for e in events), events
             assert "Magisk detected in boot ramdisk (rc=1)" in ui
 
-            # 5. BakaSU aborts on magiskboot cpio test rc=2 (unsupported/legacy root)
-            rc, ui, events, _ = run_anykernel_case(
+            # 4b. P1 recovery flow: after Magisk abort, user restores stock boot.img and reflashes -> clean stock backup
+            rc, ui, events, sd = run_anykernel_case(
+                tmp_root, f"{sh_label}_bakasu_rc1_then_stock", flavor="BakaSU", magiskboot_rc=0,
+                boot_dev_bytes=b"RESTORED_STOCK_BOOT", shared_sdcard=sd, shell_cmd=sh_cmd
+            )
+            assert rc == 0, ui
+            assert (sd / "backup_boot_pre_flow.img").read_bytes() == b"RESTORED_STOCK_BOOT"
+            assert "Backing up pre-Flow image .. OK" in ui
+
+            # 5. BakaSU aborts on magiskboot cpio test rc=2 (unsupported/legacy root) BEFORE backup
+            rc, ui, events, sd = run_anykernel_case(
                 tmp_root, f"{sh_label}_bakasu_rc2", flavor="BakaSU", magiskboot_rc=2, shell_cmd=sh_cmd
             )
             assert rc != 0
             assert "flash_boot" not in events
+            assert not (sd / "backup_boot_pre_flow.img").exists()
+            assert not any(e.startswith("dd:") for e in events), events
             assert "rc=2" in ui
 
-            # 6. BakaSU aborts on magiskboot cpio test rc=3 (any other non-zero)
-            rc, ui, events, _ = run_anykernel_case(
+            # 6. BakaSU aborts on magiskboot cpio test rc=3 (any other non-zero) BEFORE backup
+            rc, ui, events, sd = run_anykernel_case(
                 tmp_root, f"{sh_label}_bakasu_rc3", flavor="BakaSU", magiskboot_rc=3, shell_cmd=sh_cmd
             )
             assert rc != 0
             assert "flash_boot" not in events
+            assert not (sd / "backup_boot_pre_flow.img").exists()
+            assert not any(e.startswith("dd:") for e in events), events
             assert "rc=3" in ui
+
+            # 6b. split_boot failure aborts BEFORE creating any backup
+            rc, ui, events, sd = run_anykernel_case(
+                tmp_root, f"{sh_label}_split_fail", split_boot_fail=True, shell_cmd=sh_cmd
+            )
+            assert rc != 0
+            assert "flash_boot" not in events
+            assert not (sd / "backup_boot_pre_flow.img").exists()
+            assert not any(e.startswith("dd:") for e in events), events
+
+            # 6c. P2 stale-DTB / pre-Zero-DTB Flow upgrade warning (raw + gzipped + format string ahead of banner)
+            for tag, prev_k in (
+                ("flow20", b"\x00Linux version %s (%s)\x00junk\x00Linux version 5.15.207-Flow-2.0-Aphelion (bagaasadit@android-build) #1 SMP\x00"),
+                ("flow124", b"\x00Linux version 5.15.207-Flow-1.2.4 (bagaasadit@android-build) #1 SMP\x00"),
+                ("flow21b1", b"\x00Linux version 5.15.207-Flow-2.1-beta1 (bagaasadit@android-build) #1 SMP\x00"),
+                ("flow25b2", b"\x00Linux version 5.15.207-Flow-2.5-beta2 (bagaasadit@android-build) #1 SMP\x00"),
+                ("flow25rc1", b"\x00Linux version 5.15.207-Flow-2.5-rc1 (bagaasadit@android-build) #1 SMP\x00"),
+                ("flow20_gz", gzip.compress(b"\x00Linux version %s (%s)\x00Linux version 5.15.207-Flow-2.0-Aphelion (bagaasadit@android-build)\x00")),
+            ):
+                rc, ui, events, _ = run_anykernel_case(
+                    tmp_root, f"{sh_label}_p2_warn_{tag}", prev_kernel_bytes=prev_k, shell_cmd=sh_cmd
+                )
+                assert rc == 0, f"{tag}: {ui}"
+                assert "flash_boot" in events
+                assert "WARNING: Upgrading from pre-Zero-DTB Flow Kernel!" in ui, f"{tag}: {ui}"
+                assert "stock boot.img" in ui, f"{tag}: {ui}"
+
+            # 6d. P2 zero false positives on stock ROM, Flow 2.5-rc2+, rc10, Helios, and non-Zero-DTB zip
+            for tag, prev_k, inc_dtb in (
+                ("stock", b"\x00Linux version %s (%s)\x00Linux version 4.14.355-Infinity-X (builder@host) #1 SMP\x00", False),
+                ("flow25rc2", b"\x00Linux version 5.15.207-Flow-2.5-rc2 (bagaasadit@android-build) #1 SMP\x00", False),
+                ("flow25rc8", b"\x00Linux version 5.15.207-Flow-2.5-rc8 (bagaasadit@android-build) #1 SMP\x00", False),
+                ("flow25rc9", b"\x00Linux version 5.15.207-Flow-2.5-rc9 (bagaasadit@android-build) #1 SMP\x00", False),
+                ("flow25rc10", b"\x00Linux version 5.15.207-Flow-2.5-rc10 (bagaasadit@android-build) #1 SMP\x00", False),
+                ("flow25helios", b"\x00Linux version 5.15.207-Flow-2.5-Helios (bagaasadit@android-build) #1 SMP\x00", False),
+                ("with_dtb", b"\x00Linux version 5.15.207-Flow-2.0-Aphelion (bagaasadit@android-build) #1 SMP\x00", True),
+            ):
+                rc, ui, events, _ = run_anykernel_case(
+                    tmp_root, f"{sh_label}_p2_clean_{tag}",
+                    prev_kernel_bytes=prev_k, include_dtb=inc_dtb, shell_cmd=sh_cmd
+                )
+                assert rc == 0, f"{tag}: {ui}"
+                assert "flash_boot" in events
+                assert "WARNING: Upgrading from pre-Zero-DTB Flow Kernel!" not in ui, f"{tag}: {ui}"
 
             # 7. Vanilla allows rc=1 and rc=2
             for code in (1, 2):
@@ -551,8 +624,9 @@ sh -n "{ak_dir}/anykernel.sh"
     sh_names = "+".join(s[0] for s in shells)
     extra = ", real magiskboot unpack+cpio test (0/1/2)" if have_arm64_tools else ""
     print(
-        f"AnyKernel3/anykernel.sh tests ({sh_names}): backup guard (1st/2nd/dd-fail/dd-zero/dtbo), "
-        f"magiskboot rc=0/1/2/3 (BakaSU & Vanilla), post-flash sync, and build.sh stamping{extra} passed"
+        f"AnyKernel3/anykernel.sh tests ({sh_names}): backup guard & post-cpio-test ordering (P1), "
+        f"pre-Zero-DTB Flow-2.0 upgrade warning (P2), magiskboot rc=0/1/2/3 (BakaSU & Vanilla), "
+        f"post-flash sync, and build.sh stamping{extra} passed"
     )
 
 

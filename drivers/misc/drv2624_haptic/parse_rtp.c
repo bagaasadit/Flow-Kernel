@@ -4,37 +4,47 @@
 #include <linux/kernel.h>
 #include <linux/err.h>
 #include <linux/fs.h>
+#include <linux/spinlock.h>
 #include <linux/syscalls.h>
 #include "drv2624.h"
 #include "parse_rtp.h"
 
+static DEFINE_SPINLOCK(rtp_lock);
 static struct rtp_head head = { 0 };
 
 static struct idx_element *index_table;
 static unsigned char *instruction_data;
 static unsigned int instruction_size;
 
-unsigned char *instruction_begin;;
-unsigned char *instruction_current;
-unsigned char *instruction_end;
-bool open_rtp;
+static unsigned char *instruction_begin;
+static unsigned char *instruction_current;
+static unsigned char *instruction_end;
+static bool open_rtp;
+
 int pop_running_effect_command(char *command, int *data)
 {
-	if (!open_rtp) {
-		return -INVALID;
-	}
-	if (instruction_end == instruction_current)
-		return -INVALID;
+	int ret = -INVALID;
+
+	spin_lock(&rtp_lock);
+	if (!open_rtp || !instruction_begin ||
+	    !instruction_current || !instruction_end)
+		goto out;
+	if (instruction_current < instruction_begin ||
+	    instruction_current >= instruction_end)
+		goto out;
 	if ((instruction_current - instruction_begin) % 2 == 0)
 		*command = 'w';
 	else
 		*command = 'd';
 	*data = *instruction_current;
 	instruction_current++;
-	return SUCCESS;
+	ret = SUCCESS;
+out:
+	spin_unlock(&rtp_lock);
+	return ret;
 }
 
-int rtp_get_effect_duration(int id)
+static int rtp_get_effect_duration_locked(int id)
 {
 	unsigned int offset, length;
 
@@ -52,17 +62,28 @@ int rtp_get_effect_duration(int id)
 	return index_table[id].duration;
 }
 
+int rtp_get_effect_duration(int id)
+{
+	int duration;
+
+	spin_lock(&rtp_lock);
+	duration = rtp_get_effect_duration_locked(id);
+	spin_unlock(&rtp_lock);
+	return duration;
+}
+
 int set_running_effect_id(int id)
 {
-	int duration = rtp_get_effect_duration(id);
+	int duration;
 
-	if (duration < 0)
-		return duration;
-	instruction_begin = instruction_data + index_table[id].offset;
-	instruction_current = instruction_begin;
-	instruction_end =
-	    instruction_data + index_table[id].offset + index_table[id].length;
-
+	spin_lock(&rtp_lock);
+	duration = rtp_get_effect_duration_locked(id);
+	if (duration >= 0) {
+		instruction_begin = instruction_data + index_table[id].offset;
+		instruction_current = instruction_begin;
+		instruction_end = instruction_begin + index_table[id].length;
+	}
+	spin_unlock(&rtp_lock);
 	return duration;
 }
 
@@ -93,11 +114,22 @@ static int rtp_parse_header(unsigned char *pData, unsigned int nSize)
 
 int rtp_parse(unsigned char *pData, unsigned int nSize)
 {
+	struct idx_element *tbl;
 	int head_size = 0;
 	int i;
+
 	pr_info("%s begin\n", __func__);
+	spin_lock(&rtp_lock);
 	open_rtp = false;
-	if (!pData || nSize < RTP_HEAD_SIZE + INDEX_NUM * sizeof(*index_table))
+	index_table = NULL;
+	instruction_data = NULL;
+	instruction_size = 0;
+	instruction_begin = NULL;
+	instruction_current = NULL;
+	instruction_end = NULL;
+	spin_unlock(&rtp_lock);
+
+	if (!pData || nSize < RTP_HEAD_SIZE + INDEX_NUM * sizeof(*tbl))
 		return -INVALID;
 	head_size = rtp_parse_header(pData, nSize);
 	pr_info("header size: %d\n", head_size);
@@ -107,16 +139,20 @@ int rtp_parse(unsigned char *pData, unsigned int nSize)
 	}
 
 	pData += RTP_HEAD_SIZE;
-	index_table = (struct idx_element *)pData;
+	tbl = (struct idx_element *)pData;
 	for (i = 0; i < 24; i++) {
 		pr_info("%s: idx_tabel[%d] = %d, %d, %d\n",
-		       __func__, i, index_table[i].offset,
-		       index_table[i].length, index_table[i].duration);
+		       __func__, i, tbl[i].offset,
+		       tbl[i].length, tbl[i].duration);
 	}
+	spin_lock(&rtp_lock);
+	index_table = tbl;
 	instruction_data = pData + INDEX_NUM * sizeof(*index_table);
 	instruction_size = nSize - RTP_HEAD_SIZE - INDEX_NUM * sizeof(*index_table);
 	open_rtp = true;
-	pr_info("%s: idx_element size = %d\n", __func__,
+	spin_unlock(&rtp_lock);
+
+	pr_info("%s: idx_element size = %zu\n", __func__,
 	       sizeof(struct idx_element));
 	pr_info("%s end\n", __func__);
 	return SUCCESS;

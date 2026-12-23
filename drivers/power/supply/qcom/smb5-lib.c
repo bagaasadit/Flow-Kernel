@@ -2677,19 +2677,11 @@ int smblib_get_prop_batt_charge_done(struct smb_charger *chg,
 int smblib_get_prop_battery_charging_enabled(struct smb_charger *chg,
 				union power_supply_propval *val)
 {
-	int rc;
-	u8 reg;
+	if (!chg->chg_disable_votable)
+		return -EINVAL;
 
-	rc = smblib_read(chg, CHARGING_ENABLE_CMD_REG, &reg);
-	if (rc < 0) {
-		smblib_err(chg,
-			"Couldn't read battery CHARGING_ENABLE_CMD rc=%d\n",
-			rc);
-		return rc;
-	}
-
-	reg = reg & CHARGING_ENABLE_CMD_BIT;
-	val->intval = (reg == CHARGING_ENABLE_CMD_BIT);
+	val->intval = !is_client_vote_enabled(chg->chg_disable_votable,
+					      USER_VOTER);
 	return 0;
 }
 
@@ -2987,32 +2979,34 @@ static int smblib_therm_charging(struct smb_charger *chg)
 int smblib_set_prop_battery_charging_enabled(struct smb_charger *chg,
 			  const union power_supply_propval *val)
 {
-  int rc;
+	bool disable, prev;
+	int rc;
 
-  smblib_dbg(chg, PR_MISC, "%s intval= %x\n",__FUNCTION__,val->intval);
+	smblib_dbg(chg, PR_MISC, "%s intval= %x\n", __func__, val->intval);
 
-  if (1 == val->intval) {
-	  rc = smblib_masked_write(chg, CHARGING_ENABLE_CMD_REG,
-		  CHARGING_ENABLE_CMD_BIT,CHARGING_ENABLE_CMD_BIT);
-	  if (rc < 0) {
-		  smblib_err(chg, "Couldn't enable charging rc=%d\n",
-					  rc);
-		  return rc;
-	  }
-  }
-  else if (0 == val->intval) {
-	  rc = smblib_masked_write(chg, CHARGING_ENABLE_CMD_REG,
-		  CHARGING_ENABLE_CMD_BIT,0);
-	  if (rc < 0) {
-		  smblib_err(chg, "Couldn't disable charging rc=%d\n",
-					  rc);
-		  return rc;
-	  }
-  }
-  else
-	  smblib_err(chg, "Couldn't disable charging rc=%d\n",rc);
+	if (!chg->chg_disable_votable)
+		return -EINVAL;
 
-  return 0;
+	if (val->intval != 0 && val->intval != 1) {
+		smblib_err(chg, "Invalid charging_enabled intval=%d\n",
+			   val->intval);
+		return -EINVAL;
+	}
+
+	disable = !val->intval;
+	prev = is_client_vote_enabled(chg->chg_disable_votable, USER_VOTER);
+
+	rc = vote(chg->chg_disable_votable, USER_VOTER, disable, 0);
+	if (rc < 0) {
+		smblib_err(chg, "Couldn't %s charging rc=%d\n",
+			   disable ? "disable" : "enable", rc);
+		return rc;
+	}
+
+	if (prev != disable && chg->batt_psy)
+		power_supply_changed(chg->batt_psy);
+
+	return 0;
 }
 
 int smblib_set_prop_system_temp_level(struct smb_charger *chg,

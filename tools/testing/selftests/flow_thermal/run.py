@@ -43,6 +43,7 @@ def run_c_tests() -> None:
     step_src = (ROOT / "drivers/thermal/step_wise.c").read_text()
     of_src = (ROOT / "drivers/thermal/of-thermal.c").read_text()
     fb_src = (ROOT / "drivers/thermal/flow_thermal_fallback.c").read_text()
+    smb5_src = (ROOT / "drivers/power/supply/qcom/smb5-lib.c").read_text()
 
     code = (HERE / "thermal_fallback_test.c").read_text()
     code = re.sub(
@@ -53,6 +54,11 @@ def run_c_tests() -> None:
     code = re.sub(
         r"/\* EXTRACT_OF_THERMAL ([a-zA-Z0-9_]+) \*/",
         lambda m: extract_function(of_src, m.group(1)),
+        code,
+    )
+    code = re.sub(
+        r"/\* EXTRACT_SMB5 ([a-zA-Z0-9_]+) \*/",
+        lambda m: extract_function(smb5_src, m.group(1)),
         code,
     )
     code = code.replace("/* EXTRACT_FALLBACK_BODY */", extract_fallback_body(fb_src))
@@ -122,7 +128,24 @@ def run_build_wiring_checks() -> None:
     assert "CONFIG_MSM_DRM_NOTIFY" not in fb_src
     assert "POWER_SUPPLY_PROP_CHARGING_ENABLED" in fb_src
     assert "POWER_SUPPLY_STATUS_FULL" in fb_src
-    print("flow_thermal_fallback build wiring & zero-wakeup invariants passed")
+
+    smb5_src = (ROOT / "drivers/power/supply/qcom/smb5-lib.c").read_text()
+    get_fn = extract_function(smb5_src, "smblib_get_prop_battery_charging_enabled")
+    set_fn = extract_function(smb5_src, "smblib_set_prop_battery_charging_enabled")
+    assert "is_client_vote_enabled(chg->chg_disable_votable" in get_fn and "USER_VOTER" in get_fn, (
+        "smblib_get_prop_battery_charging_enabled must report !USER_VOTER on chg_disable_votable"
+    )
+    assert "vote(chg->chg_disable_votable, USER_VOTER" in set_fn, (
+        "smblib_set_prop_battery_charging_enabled must vote USER_VOTER on chg_disable_votable"
+    )
+    assert "CHARGING_ENABLE_CMD_REG" not in set_fn, (
+        "smblib_set_prop_battery_charging_enabled must not bypass chg_disable_votable"
+    )
+    direct_cmd_writes = re.findall(r"smblib_masked_write\([^;]*CHARGING_ENABLE_CMD_REG", smb5_src)
+    assert len(direct_cmd_writes) == 1, (
+        f"expected CHARGING_ENABLE_CMD_REG to be written only via chg_disable_votable callback, found {len(direct_cmd_writes)}"
+    )
+    print("flow_thermal_fallback + smb5 votable build wiring & zero-wakeup invariants passed")
 
 
 if __name__ == "__main__":

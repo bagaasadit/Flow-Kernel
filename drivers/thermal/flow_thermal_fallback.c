@@ -838,20 +838,23 @@ static bool flow_is_charging_active(bool holding_pause)
 		return false;
 
 	/*
-	 * When we are NOT holding our own lvl-max charging pause (which clears
-	 * CHARGING_ENABLE_CMD_BIT via chg_disable_votable):
-	 *  - Yield to Flow-Engine Bypass Charging / Charge Limit / Charge
-	 *    Cooldown (which write 0 to battery/charging_enabled on qpnp-smb5),
-	 *    so we never cut usb_icl during Bypass Gaming or re-enable charging.
-	 *  - Go idle-silent when battery charging has terminated (STATUS_FULL)
-	 *    overnight on charger; chg_state_change_irq_handler notifies on
-	 *    recharge or resume.
+	 * Yield unconditionally to Flow-Engine Bypass Charging / Charge Limit /
+	 * Charge Cooldown (which vote USER_VOTER on chg_disable_votable via
+	 * battery/charging_enabled=0). Because battery/charging_enabled reports
+	 * !USER_VOTER rather than the raw hardware bit, it remains 1 during our
+	 * own THERMAL_DAEMON_VOTER pause and drops to 0 immediately when
+	 * userspace disables charging even mid-thermal-pause.
+	 */
+	if (!flow_psy_read_prop("battery", POWER_SUPPLY_PROP_CHARGING_ENABLED,
+				&val) && !val)
+		return false;
+
+	/*
+	 * When not holding our own lvl-max charging pause, go idle-silent once
+	 * battery charging has terminated (STATUS_FULL) overnight on charger;
+	 * chg_state_change_irq_handler notifies on recharge or resume.
 	 */
 	if (!holding_pause) {
-		if (!flow_psy_read_prop("battery",
-					POWER_SUPPLY_PROP_CHARGING_ENABLED,
-					&val) && !val)
-			return false;
 		if (!flow_psy_read_prop("battery", POWER_SUPPLY_PROP_STATUS,
 					&val) &&
 		    val == POWER_SUPPLY_STATUS_FULL)

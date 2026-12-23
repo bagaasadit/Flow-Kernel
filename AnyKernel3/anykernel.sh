@@ -42,6 +42,49 @@ ui_print "  Maintainer : bagaasadit";
 ui_print "  ─────────────────────────────────";
 ui_print " ";
 
+## AnyKernel install
+
+split_boot || abort "split_boot failed";
+ui_print "  • Unpacking boot image ......... OK";
+
+if [ "$FLOW_FLAVOR" = "BakaSU" ] && [ -f "$SPLITIMG/ramdisk.cpio" ]; then
+	_mb="";
+	[ -x "$BIN/magiskboot" ] && _mb="$BIN/magiskboot";
+	[ -z "$_mb" ] && command -v magiskboot >/dev/null 2>&1 && _mb="magiskboot";
+	if [ -n "$_mb" ]; then
+		"$_mb" cpio "$SPLITIMG/ramdisk.cpio" test >/dev/null 2>&1;
+		_mb_rc=$?;
+		if [ "$_mb_rc" -eq 1 ]; then
+			abort "Magisk detected in boot ramdisk (rc=1)! Flashing Flow Kernel BakaSU over Magisk causes a dual-root bootloop. Restore stock boot.img first, or flash Flow Kernel Vanilla (Non-KSU).";
+		elif [ "$_mb_rc" -ne 0 ]; then
+			abort "Unsupported/legacy ramdisk root or non-stock ramdisk detected (magiskboot cpio test rc=${_mb_rc})! Flashing Flow Kernel BakaSU over a patched ramdisk causes a dual-root bootloop. Restore stock boot.img first, or flash Flow Kernel Vanilla (Non-KSU).";
+		fi;
+	fi;
+fi;
+
+if [ ! -f "$AKHOME/dtb" ] && [ ! -f "$AKHOME/dtb.img" ] && [ -f "$SPLITIMG/kernel" ]; then
+	_prev_kver="";
+	if command -v strings >/dev/null 2>&1; then
+		_prev_kver="$(strings "$SPLITIMG/kernel" 2>/dev/null | grep -m1 -E 'Linux version [0-9]+\.[0-9]+' || true)";
+		if [ -z "$_prev_kver" ] && command -v gzip >/dev/null 2>&1; then
+			_prev_kver="$(gzip -dc "$SPLITIMG/kernel" 2>/dev/null | strings 2>/dev/null | grep -m1 -E 'Linux version [0-9]+\.[0-9]+' || true)";
+		fi;
+	elif command -v grep >/dev/null 2>&1; then
+		_prev_kver="$(grep -a -m1 -E 'Linux version [0-9]+\.[0-9]+' "$SPLITIMG/kernel" 2>/dev/null || true)";
+	fi;
+	case "$_prev_kver" in
+		*"-Flow-1."* | *"-Flow-2.0"* | *"-Flow-2.1"* | *"-Flow-2.5-beta"* | *"-Flow-2.5-rc1 "* | *"-Flow-2.5-rc1-"* | *"-Flow-2.5-rc1")
+			ui_print " ";
+			ui_print "  [!] WARNING: Upgrading from pre-Zero-DTB Flow Kernel!";
+			ui_print "      Current boot.img likely holds stale Flow 2.0 DTB";
+			ui_print "      instead of your ROM's stock DTB.";
+			ui_print "      Recommended: restore stock boot.img (or";
+			ui_print "      /sdcard/backup_boot_pre_flow.img), then reflash.";
+			ui_print " ";
+			;;
+	esac;
+fi;
+
 BACKUP_OK=0
 BACKUP_PRESERVED=0
 if mountpoint -q /data; then
@@ -77,26 +120,6 @@ if mountpoint -q /data; then
 	fi;
 else
 	ui_print "  • /data not mounted; skipped /sdcard backup";
-fi;
-
-## AnyKernel install
-
-split_boot || abort "split_boot failed";
-ui_print "  • Unpacking boot image ......... OK";
-
-if [ "$FLOW_FLAVOR" = "BakaSU" ] && [ -f "$SPLITIMG/ramdisk.cpio" ]; then
-	_mb="";
-	[ -x "$BIN/magiskboot" ] && _mb="$BIN/magiskboot";
-	[ -z "$_mb" ] && command -v magiskboot >/dev/null 2>&1 && _mb="magiskboot";
-	if [ -n "$_mb" ]; then
-		"$_mb" cpio "$SPLITIMG/ramdisk.cpio" test >/dev/null 2>&1;
-		_mb_rc=$?;
-		if [ "$_mb_rc" -eq 1 ]; then
-			abort "Magisk detected in boot ramdisk (rc=1)! Flashing Flow Kernel BakaSU over Magisk causes a dual-root bootloop. Restore stock boot.img first, or flash Flow Kernel Vanilla (Non-KSU).";
-		elif [ "$_mb_rc" -ne 0 ]; then
-			abort "Unsupported/legacy ramdisk root or non-stock ramdisk detected (magiskboot cpio test rc=${_mb_rc})! Flashing Flow Kernel BakaSU over a patched ramdisk causes a dual-root bootloop. Restore stock boot.img first, or flash Flow Kernel Vanilla (Non-KSU).";
-		fi;
-	fi;
 fi;
 
 flash_boot || abort "flash_boot failed";

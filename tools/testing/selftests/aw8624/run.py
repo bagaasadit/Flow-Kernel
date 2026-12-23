@@ -10,10 +10,16 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[4]
 DRIVER = ROOT / "drivers/misc/aw8624_haptic/aw8624.c"
 DRV_DRIVER = ROOT / "drivers/misc/drv2624_haptic/drv2624.c"
+PARSE_RTP = ROOT / "drivers/misc/drv2624_haptic/parse_rtp.c"
 source = DRIVER.read_text()
 drv_source = DRV_DRIVER.read_text()
+parse_rtp_source = PARSE_RTP.read_text()
 if re.search(r"(?m)^\s*#\s*define\s+DEBUG\b", drv_source):
     raise RuntimeError("drv2624.c must not define DEBUG (causes unconditional dmesg spam)")
+parse_rtp_marker = "static DEFINE_SPINLOCK(rtp_lock);"
+if parse_rtp_marker not in parse_rtp_source:
+    raise RuntimeError("parse_rtp.c missing rtp_lock marker")
+parse_rtp_body = parse_rtp_marker + parse_rtp_source.split(parse_rtp_marker, 1)[1]
 MOCKS = [(Path(__file__).with_name("mock.c"), source),
          (Path(__file__).with_name("lifetime.c"), source),
          (Path(__file__).with_name("files.c"), source),
@@ -83,6 +89,7 @@ with tempfile.TemporaryDirectory(prefix="aw8624-test-") as temp:
     for template, driver_source in MOCKS:
         mock = re.sub(r"/\* EXTRACT ([a-zA-Z0-9_]+) \*/",
                       lambda m: extract(driver_source, m.group(1)), template.read_text())
+        mock = mock.replace("/* EXTRACT_PARSE_RTP_BODY */", parse_rtp_body)
         mock = mock.replace("/* EXTRACT_RTP_TABLE */", table.group(0))
         mock = mock.replace("/* EXTRACT_PLAYBACK_DEFAULT */", default_duration)
         mock = mock.replace("/* EXTRACT_HEADER_DEFINES */", header_defines)

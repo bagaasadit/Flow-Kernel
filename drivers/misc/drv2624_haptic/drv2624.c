@@ -62,15 +62,17 @@ static int drv2624_recover(struct drv2624_data *pDRV2624);
 static unsigned char *rtp_data;
 static void drv2624_set_mode_reg(struct drv2624_data *pDRV2624, char WorkMode);
 
-static void get_command_str(struct drv2624_data *pDRV2624)
+static void get_command_str(struct drv2624_data *pDRV2624, u32 generation)
 {
 	char command = 0;
 	int nResult;
 	int pop_result = 1;
 	int data;
+
 	dev_dbg(pDRV2624->dev, "%s: enter\n", __func__);
-	while (pDRV2624->mnVibratorPlaying == YES &&
-	       READ_ONCE(pDRV2624->mbPlayRequested)) {
+	while (READ_ONCE(pDRV2624->mnVibratorPlaying) == YES &&
+	       READ_ONCE(pDRV2624->mbPlayRequested) &&
+	       READ_ONCE(pDRV2624->play_generation) == generation) {
 		pop_result = pop_running_effect_command(&command, &data);
 		if (pop_result < 0)
 			break;
@@ -254,15 +256,18 @@ static int drv2624_set_go_bit(struct drv2624_data *pDRV2624, unsigned char val)
 static inline int drv2624_change_mode(struct drv2624_data *pDRV2624,
 				      drv2624_mode_t work_mode)
 {
+	unsigned char hw_mode = (work_mode == DRV2624_NEW_RTP_MODE) ?
+				DRV2624_RTP_MODE : (unsigned char)work_mode;
+
 	pDRV2624->mnWorkMode = work_mode;
-	drv2624_set_mode_reg(pDRV2624, work_mode);
+	drv2624_set_mode_reg(pDRV2624, hw_mode);
 	return drv2624_set_bits(pDRV2624, DRV2624_REG_MODE, WORKMODE_MASK,
-				work_mode);
+				hw_mode);
 }
 
 static inline void drv2624_set_stopflag(struct drv2624_data *pDRV2624)
 {
-	pDRV2624->mnVibratorPlaying = NO;
+	WRITE_ONCE(pDRV2624->mnVibratorPlaying, NO);
 	dev_dbg(pDRV2624->dev, "%s: mnVibratorPlaying=%d\n", __func__,
 			 pDRV2624->mnVibratorPlaying);
 //      pDRV2624->mnEffectType = 0;
@@ -1589,8 +1594,6 @@ static int drv2624_haptics_upload_effect(struct input_dev *dev,
 	unsigned long flags;
 	int nResult = 0, new_type = effect->type, new_mode;
 	bool reset_gain = false, stop_prior = false;
-	bool set_rtp_id = false;
-	int new_rtp_id = 0;
 	uint time_ms = 0;
 
 	dev_dbg(pDRV2624->dev, "%s enter function\n", __func__);
@@ -1714,8 +1717,6 @@ static int drv2624_haptics_upload_effect(struct input_dev *dev,
 			}
 			/* Do not reset the active stream if the user copy failed. */
 			new_play.length = 0;
-			new_rtp_id = new_play.effect_id - 1;
-			set_rtp_id = true;
 			new_mode = DRV2624_NEW_RTP_MODE;
 			reset_gain = true;
 			break;
@@ -1729,13 +1730,12 @@ static int drv2624_haptics_upload_effect(struct input_dev *dev,
 		break;
 	}
 	if (nResult == 0) {
-		bool active_rtp = pDRV2624->mnWorkMode == DRV2624_RTP_MODE &&
-				  pDRV2624->mnVibratorPlaying == YES;
+		bool active_rtp = (pDRV2624->mnWorkMode == DRV2624_RTP_MODE ||
+				   pDRV2624->mnWorkMode == DRV2624_NEW_RTP_MODE) &&
+				  READ_ONCE(pDRV2624->mnVibratorPlaying) == YES;
 
 		pDRV2624->play = new_play;
 		pDRV2624->msWaveformSequencer = new_sequence;
-		if (set_rtp_id)
-			set_running_effect_id(new_rtp_id);
 
 		/*
 		 * Publish effect type/mode atomically against playback()
@@ -1852,8 +1852,10 @@ static void haptics_playback_work_routine(struct work_struct *work)
 	}
 	case DRV2624_NEW_RTP_MODE:
 		pDRV2624->play.length = 0;
-		pDRV2624->mnWorkMode = DRV2624_RTP_MODE;
-		nResult = drv2624_change_mode(pDRV2624, DRV2624_RTP_MODE);
+		nResult = set_running_effect_id(pDRV2624->play.effect_id - 1);
+		if (nResult < 0)
+			goto unlock;
+		nResult = drv2624_change_mode(pDRV2624, DRV2624_NEW_RTP_MODE);
 		if (nResult < 0)
 			goto end;
 		nResult = drv2624_reg_write(pDRV2624, DRV2624_REG_RTP_INPUT, 0);
@@ -1865,11 +1867,11 @@ static void haptics_playback_work_routine(struct work_struct *work)
 			drv2624_set_go_bit(pDRV2624, STOP);
 			goto end;
 		}
-		pDRV2624->mnVibratorPlaying = YES;
+		WRITE_ONCE(pDRV2624->mnVibratorPlaying, YES);
 		pDRV2624->last_play_gen = generation;
 		/* Erase can now stop the running stream while its delays execute. */
 		mutex_unlock(&pDRV2624->lock);
-		get_command_str(pDRV2624);
+		get_command_str(pDRV2624, generation);
 		goto exit;
 	case DRV2624_RTP_MODE:
 		dev_dbg(pDRV2624->dev, "%s enter effect.length(%d) \n",

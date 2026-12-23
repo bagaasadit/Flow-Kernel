@@ -11,6 +11,10 @@
 #include <string.h>
 
 #define DRV2624_REG_ID 0x00
+#define DRV2624_REG_MODE 0x07
+#define WORKMODE_MASK 0x03
+#define MODE_RTP 0x00
+#define MODE_CALIBRATION 0x03
 #define DRV2624_REG_GO 0x0c
 #define DRV2624_REG_CONTROL2 0x0d
 #define DRV2624_REG_RTP_INPUT 0x0e
@@ -41,6 +45,10 @@
 #define MSEC_PER_SEC 1000
 #define NSEC_PER_MSEC 1000000ULL
 #define HRTIMER_MODE_REL 0
+#define RTP_HEAD_SIZE 16
+#define INDEX_NUM 512
+#define INVALID 1
+#define SUCCESS 0
 
 typedef uint8_t u8;
 typedef uint16_t u16;
@@ -53,15 +61,20 @@ typedef unsigned int uint;
 static int err_log_count, info_log_count;
 #define dev_dbg(...) do {} while (0)
 #define pr_debug(...) do {} while (0)
+#define pr_info(...) do {} while (0)
 #define dev_err(...) do { err_log_count++; } while (0)
 #define dev_info(...) do { info_log_count++; } while (0)
+
+#define DEFINE_SPINLOCK(x) pthread_mutex_t x = PTHREAD_MUTEX_INITIALIZER
+#define spin_lock(l) assert(pthread_mutex_lock(l) == 0)
+#define spin_unlock(l) assert(pthread_mutex_unlock(l) == 0)
 
 #define READ_ONCE(x) __atomic_load_n(&(x), __ATOMIC_SEQ_CST)
 #define WRITE_ONCE(x, v) __atomic_store_n(&(x), (v), __ATOMIC_SEQ_CST)
 #define container_of(ptr, type, member) ((type *)((char *)(ptr) - offsetof(type, member)))
 #define mutex_lock(l) assert(pthread_mutex_lock(l) == 0)
 #define mutex_unlock(l) assert(pthread_mutex_unlock(l) == 0)
-static int event_lock_depth;
+static _Thread_local int event_lock_depth;
 #define spin_lock_irqsave(l, flags)                                                                \
 	do {                                                                                       \
 		(flags) = 0;                                                                       \
@@ -142,18 +155,42 @@ enum {
 	OP_SET_WAVEFORM,
 	OP_PLAY_EFFECT,
 };
+struct rtp_head {
+	uint32_t magic_num;
+	uint32_t ver;
+	uint16_t effect_num;
+	uint16_t reserve1;
+	uint16_t reserve2;
+	uint16_t reserve3;
+};
+
+struct idx_element {
+	uint16_t offset;
+	uint16_t length;
+	uint16_t duration;
+};
+
+/* Extracted real parse_rtp.c implementation (spinlock + >= bounds check) */
+/* EXTRACT_PARSE_RTP_BODY */
+
 static int write_error, read_error_at, mismatch_reads, reads, delays;
 static int gain_works, playback_works;
 static int stop_calls, play_effect_calls, change_mode_calls;
 static int hw_reset_calls, init_calls, ram_reload_bytes;
-static int rtp_writes, scale_writes, copy_from_err, copy_to_err, rtp_dur_result;
-static int timer_cancels, timer_starts, sleep_calls, running_rtp_id;
+static int rtp_writes, scale_writes, copy_from_err, copy_to_err;
+static int timer_cancels, timer_starts, sleep_calls;
 static int set_waveform_calls, fail_reg, hrtimer_start_event_lock_depth;
 static int op_log[32], op_count;
+static unsigned char rtp_log[64];
+static int rtp_log_count;
+static int sleep_ms_log[32], sleep_ms_count;
 static bool fail_reg_once, play_arrives_during_stop, preempt_during_go, stop_during_go;
-static unsigned char requested, last_rtp_input, last_ram_scale;
+static bool rtp_stress_mode;
+static unsigned char requested, last_rtp_input, last_ram_scale, last_hw_mode;
 static unsigned char hw_seq[DRV2624_SEQUENCER_SIZE], hw_loop[2];
 static struct input_dev *active_idev;
+static void (*usleep_hook)(int ms);
+static pthread_mutex_t hw_mock_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static void record_op(int op)
 {
@@ -182,9 +219,16 @@ static void hrtimer_start(struct hrtimer *t, ktime_t exp, int mode)
 }
 static void usleep_range(s64 lo, s64 hi)
 {
-	(void)lo;
+	int ms = (int)(lo / 1000);
+
 	(void)hi;
+	assert(pthread_mutex_lock(&hw_mock_lock) == 0);
 	sleep_calls++;
+	if (sleep_ms_count < (int)(sizeof(sleep_ms_log) / sizeof(sleep_ms_log[0])))
+		sleep_ms_log[sleep_ms_count++] = ms;
+	assert(pthread_mutex_unlock(&hw_mock_lock) == 0);
+	if (usleep_hook)
+		usleep_hook(ms);
 }
 static int copy_from_user(void *dst, const void *src, size_t n)
 {
@@ -262,8 +306,15 @@ static int drv2624_reg_write(struct drv2624_data *d, unsigned char reg, unsigned
 		return write_error;
 	}
 	assert(reg == DRV2624_REG_RTP_INPUT);
+	assert(pthread_mutex_lock(&hw_mock_lock) == 0);
 	rtp_writes++;
 	last_rtp_input = val;
+	if (rtp_log_count < (int)(sizeof(rtp_log) / sizeof(rtp_log[0])))
+		rtp_log[rtp_log_count++] = val;
+	if (rtp_stress_mode)
+		assert(val == 0 || val == 0x40 || val == 0x20 ||
+		       val == 0x60 || val == 0x10 || val == 0x50);
+	assert(pthread_mutex_unlock(&hw_mock_lock) == 0);
 	return write_error;
 }
 static int drv2624_bulk_write(struct drv2624_data *d, unsigned char reg,
@@ -312,10 +363,29 @@ static int drv2624_reg_read(struct drv2624_data *d, unsigned char reg)
 		return -EIO;
 	return reads <= mismatch_reads ? !requested : requested;
 }
+static void drv2624_set_mode_reg(struct drv2624_data *d, char mode)
+{
+	(void)d;
+	assert((unsigned char)mode <= MODE_CALIBRATION);
+}
 static int drv2624_set_bits(struct drv2624_data *d, unsigned char reg,
 			    unsigned char mask, unsigned char val)
 {
 	(void)d;
+	if (reg == DRV2624_REG_MODE) {
+		assert(mask == WORKMODE_MASK);
+		assert(val <= MODE_CALIBRATION);
+		last_hw_mode = val;
+		change_mode_calls++;
+		if (fail_reg >= 0 && reg == (unsigned char)fail_reg) {
+			if (fail_reg_once) {
+				fail_reg = -1;
+				fail_reg_once = false;
+			}
+			return -EIO;
+		}
+		return write_error;
+	}
 	assert(reg == DRV2624_REG_CONTROL2 && mask == SCALE_MASK);
 	record_op(OP_SET_SCALE);
 	scale_writes++;
@@ -379,20 +449,9 @@ static int drv2624_enableIRQ(struct drv2624_data *d, unsigned char rtp)
 	(void)rtp;
 	return 0;
 }
-static int drv2624_change_mode(struct drv2624_data *d, drv2624_mode_t mode)
-{
-	d->mnWorkMode = mode;
-	change_mode_calls++;
-	return 0;
-}
-static void get_command_str(struct drv2624_data *d) { (void)d; }
-static int rtp_get_effect_duration(int id)
-{
-	(void)id;
-	return rtp_dur_result;
-}
-static void set_running_effect_id(int id) { running_rtp_id = id; }
 
+/* EXTRACT drv2624_change_mode */
+/* EXTRACT get_command_str */
 /* EXTRACT drv2624_scale_gain */
 /* EXTRACT drv2624_next_play_gen */
 /* EXTRACT drv2624_calc_rtp_input */
@@ -415,7 +474,6 @@ static void reset(void)
 	stop_calls = play_effect_calls = change_mode_calls = 0;
 	hw_reset_calls = init_calls = ram_reload_bytes = 0;
 	rtp_writes = scale_writes = copy_from_err = copy_to_err = 0;
-	rtp_dur_result = -ENOENT;
 	timer_cancels = timer_starts = sleep_calls = 0;
 	set_waveform_calls = 0;
 	fail_reg = -1;
@@ -423,13 +481,20 @@ static void reset(void)
 	hrtimer_start_event_lock_depth = event_lock_depth = 0;
 	memset(op_log, 0, sizeof(op_log));
 	op_count = 0;
+	memset(rtp_log, 0, sizeof(rtp_log));
+	rtp_log_count = 0;
+	memset(sleep_ms_log, 0, sizeof(sleep_ms_log));
+	sleep_ms_count = 0;
 	play_arrives_during_stop = preempt_during_go = stop_during_go = false;
-	running_rtp_id = -1;
+	rtp_stress_mode = false;
+	usleep_hook = NULL;
 	last_rtp_input = 0;
 	last_ram_scale = 0xff;
+	last_hw_mode = 0xff;
 	memset(hw_seq, 0xff, sizeof(hw_seq));
 	memset(hw_loop, 0xff, sizeof(hw_loop));
 	err_log_count = info_log_count = 0;
+	(void)rtp_parse(NULL, 0);
 }
 
 static void init_dev(struct drv2624_data *d, struct input_dev *idev)
@@ -690,7 +755,7 @@ static void test_upload_error_and_playback_stop(void)
 
 	/* Missing-RTP FF_PERIODIC fallback must reset stale ff_gain before click. */
 	d.ff_gain = 0x0400;
-	rtp_dur_result = -ENOENT;
+	(void)rtp_parse(NULL, 0);
 	assert(upload_periodic(&idev, 25, LIGHT_MAGNITUDE, data) == 0);
 	assert(d.ff_gain == 0xffff && d.play.rtp_input == 0x3f &&
 	       data[CUSTOM_DATA_TIMEOUT_MSEC_IDX] == 25);
@@ -871,6 +936,237 @@ static void test_ram_ordering_and_waveform_error(void)
 	destroy_dev(&d, &idev);
 }
 
+static unsigned char test_rtp_blob[RTP_HEAD_SIZE + INDEX_NUM * sizeof(struct idx_element) + 32];
+
+static void build_test_rtp_blob(void)
+{
+	struct idx_element *tbl;
+	unsigned char *inst;
+	uint32_t ver = 1;
+	uint16_t eff_num = 2;
+
+	memset(test_rtp_blob, 0, sizeof(test_rtp_blob));
+	test_rtp_blob[0] = 0xcf;
+	test_rtp_blob[1] = 0xcf;
+	test_rtp_blob[2] = 0x00;
+	test_rtp_blob[3] = 0x00;
+	memcpy(test_rtp_blob + 4, &ver, sizeof(ver));
+	memcpy(test_rtp_blob + 8, &eff_num, sizeof(eff_num));
+
+	tbl = (struct idx_element *)(test_rtp_blob + RTP_HEAD_SIZE);
+	inst = test_rtp_blob + RTP_HEAD_SIZE + INDEX_NUM * sizeof(struct idx_element);
+
+	/* Effect 20 (sparse ID > fw_effCount=10): [w=0x40, d=2, w=0x20, d=1], dur=30ms */
+	tbl[20].offset = 0;
+	tbl[20].length = 4;
+	tbl[20].duration = 30;
+	inst[0] = 0x40;
+	inst[1] = 2;
+	inst[2] = 0x20;
+	inst[3] = 1;
+
+	/* Effect 25: [w=0x60, d=1, w=0x10, d=1, w=0x50, d=1], dur=45ms */
+	tbl[25].offset = 4;
+	tbl[25].length = 6;
+	tbl[25].duration = 45;
+	inst[4] = 0x60;
+	inst[5] = 1;
+	inst[6] = 0x10;
+	inst[7] = 1;
+	inst[8] = 0x50;
+	inst[9] = 1;
+
+	/* Effect 30: intentionally out-of-bounds length */
+	tbl[30].offset = 28;
+	tbl[30].length = 10;
+	tbl[30].duration = 50;
+}
+
+static struct input_dev *hook_idev;
+static int hook_action;
+static int hook_fired;
+
+static void rtp_midstream_hook(int ms)
+{
+	u16 data[3];
+
+	(void)ms;
+	if (hook_fired)
+		return;
+	hook_fired = 1;
+	if (hook_action == 1) {
+		/* Concurrent upload of effect 20 while effect 25 is streaming */
+		assert(upload_periodic(hook_idev, 20, STRONG_MAGNITUDE, data) == 0);
+	} else if (hook_action == 2) {
+		/* Concurrent replay playback(1) while effect 25 is streaming */
+		assert(play_locked(hook_idev, 0, 1) == 0);
+	} else if (hook_action == 3) {
+		/* Concurrent erase() while effect 25 is streaming */
+		assert(drv2624_haptics_erase(hook_idev, 0) == 0);
+	}
+}
+
+struct rtp_stress_ctx {
+	struct drv2624_data *d;
+	struct input_dev *idev;
+	volatile int stop;
+};
+
+static void *rtp_stress_writer_thread(void *arg)
+{
+	struct rtp_stress_ctx *ctx = arg;
+	u16 data[3];
+
+	for (int i = 0; i < 400; i++) {
+		u16 eff = (i & 1) ? 20 : 25;
+
+		assert(upload_periodic(ctx->idev, eff, STRONG_MAGNITUDE, data) == 0);
+		assert(play_locked(ctx->idev, 0, 1) == 0);
+		if ((i % 7) == 0)
+			assert(set_running_effect_id(eff) >= 0);
+		if ((i % 13) == 0)
+			assert(drv2624_haptics_erase(ctx->idev, 0) == 0);
+	}
+	__atomic_store_n(&ctx->stop, 1, __ATOMIC_SEQ_CST);
+	return NULL;
+}
+
+static void test_new_rtp_replay_concurrency_and_bounds(void)
+{
+	struct drv2624_data d;
+	struct input_dev idev;
+	u16 data[3];
+	char cmd = 0;
+	int val = 0;
+
+	reset();
+	init_dev(&d, &idev);
+	build_test_rtp_blob();
+
+	/* 1. parse_rtp.c bounds & NULL cursor safety */
+	assert(pop_running_effect_command(&cmd, &val) == -INVALID);
+	assert(rtp_parse(test_rtp_blob, 8) == -INVALID);
+	test_rtp_blob[0] = 0x00;
+	assert(rtp_parse(test_rtp_blob, sizeof(test_rtp_blob)) == -INVALID);
+	test_rtp_blob[0] = 0xcf;
+	assert(rtp_parse(test_rtp_blob, sizeof(test_rtp_blob)) == SUCCESS);
+	/* Validated parse before any set_running_effect_id -> NULL cursor rejected safely */
+	assert(pop_running_effect_command(&cmd, &val) == -INVALID);
+	assert(rtp_get_effect_duration(-1) == -INVALID);
+	assert(rtp_get_effect_duration(INDEX_NUM) == -INVALID);
+	assert(rtp_get_effect_duration(19) == -INVALID); /* length == 0 */
+	assert(rtp_get_effect_duration(30) == -INVALID); /* offset+length > size */
+	assert(rtp_get_effect_duration(20) == 30);
+	assert(rtp_get_effect_duration(25) == 45);
+
+	/* Explicit >= and < bounds check in pop_running_effect_command() */
+	assert(set_running_effect_id(20) == 30);
+	instruction_current = instruction_end + 1;
+	assert(pop_running_effect_command(&cmd, &val) == -INVALID);
+	instruction_current = instruction_begin - 1;
+	assert(pop_running_effect_command(&cmd, &val) == -INVALID);
+
+	/* 2. DRV2624_NEW_RTP_MODE play #1 and replay #2 WITHOUT re-upload */
+	assert(upload_periodic(&idev, 20, STRONG_MAGNITUDE, data) == 0);
+	assert(d.mnEffectType == FF_PERIODIC && d.mnWorkMode == DRV2624_NEW_RTP_MODE);
+	assert(d.play.length == 0 && d.play.effect_id == 21);
+	assert(data[CUSTOM_DATA_TIMEOUT_SEC_IDX] == 0 &&
+	       data[CUSTOM_DATA_TIMEOUT_MSEC_IDX] == 30);
+
+	/* Play #1 */
+	rtp_log_count = sleep_ms_count = sleep_calls = 0;
+	assert(play_locked(&idev, 0, 1) == 0);
+	assert(d.mbPlayRequested && d.mnWorkMode == DRV2624_NEW_RTP_MODE);
+	haptics_playback_work_routine(&d.haptics_playback_work);
+	assert(last_hw_mode == MODE_RTP);
+	assert(d.mnWorkMode == DRV2624_NEW_RTP_MODE); /* NOT clobbered to DRV2624_RTP_MODE! */
+	assert(d.mnVibratorPlaying == NO && d.last_play_gen == 0);
+	assert(rtp_log_count == 3 && rtp_log[0] == 0 && rtp_log[1] == 0x40 && rtp_log[2] == 0x20);
+	assert(sleep_ms_count == 2 && sleep_ms_log[0] == 2 && sleep_ms_log[1] == 1);
+
+	/* Play #2: replay SAME uploaded effect WITHOUT re-upload */
+	rtp_log_count = sleep_ms_count = sleep_calls = playback_works = 0;
+	assert(play_locked(&idev, 0, 1) == 0);
+	assert(d.mbPlayRequested && playback_works == 1);
+	haptics_playback_work_routine(&d.haptics_playback_work);
+	assert(last_hw_mode == MODE_RTP);
+	assert(d.mnWorkMode == DRV2624_NEW_RTP_MODE);
+	assert(d.mnVibratorPlaying == NO && d.last_play_gen == 0);
+	assert(rtp_log_count == 3 && rtp_log[0] == 0 && rtp_log[1] == 0x40 && rtp_log[2] == 0x20);
+	assert(sleep_ms_count == 2 && sleep_ms_log[0] == 2 && sleep_ms_log[1] == 1);
+
+	/* Play #3 after I2C change_mode error -> recover preserves NEW_RTP_MODE -> replay works */
+	fail_reg = DRV2624_REG_MODE;
+	fail_reg_once = true;
+	hw_reset_calls = 0;
+	assert(play_locked(&idev, 0, 1) == 0);
+	haptics_playback_work_routine(&d.haptics_playback_work);
+	assert(hw_reset_calls == 1 && d.mnEffectType == FF_PERIODIC &&
+	       d.mnWorkMode == DRV2624_NEW_RTP_MODE);
+	rtp_log_count = sleep_ms_count = 0;
+	assert(play_locked(&idev, 0, 1) == 0);
+	haptics_playback_work_routine(&d.haptics_playback_work);
+	assert(rtp_log_count == 3 && rtp_log[1] == 0x40 && rtp_log[2] == 0x20);
+
+	/* 3a. Concurrent upload of effect 20 mid-stream during effect 25 */
+	assert(upload_periodic(&idev, 25, STRONG_MAGNITUDE, data) == 0);
+	assert(play_locked(&idev, 0, 1) == 0);
+	rtp_log_count = sleep_ms_count = playback_works = 0;
+	hook_idev = &idev;
+	hook_action = 1;
+	hook_fired = 0;
+	usleep_hook = rtp_midstream_hook;
+	haptics_playback_work_routine(&d.haptics_playback_work);
+	usleep_hook = NULL;
+	assert(hook_fired == 1);
+	/* Stopped cleanly after first command of effect 25 without touching effect 20 cursor */
+	assert(rtp_log_count == 2 && rtp_log[0] == 0 && rtp_log[1] == 0x60);
+	assert(!d.mbPlayRequested && playback_works == 1 && d.play.effect_id == 21);
+	/* Now play the newly uploaded effect 20 -> plays completely from start */
+	rtp_log_count = sleep_ms_count = 0;
+	assert(play_locked(&idev, 0, 1) == 0);
+	haptics_playback_work_routine(&d.haptics_playback_work);
+	assert(rtp_log_count == 3 && rtp_log[0] == 0 && rtp_log[1] == 0x40 && rtp_log[2] == 0x20);
+
+	/* 3b. Concurrent replay playback(1) mid-stream aborts stale generation early */
+	assert(upload_periodic(&idev, 25, STRONG_MAGNITUDE, data) == 0);
+	assert(play_locked(&idev, 0, 1) == 0);
+	rtp_log_count = sleep_ms_count = 0;
+	hook_action = 2;
+	hook_fired = 0;
+	usleep_hook = rtp_midstream_hook;
+	haptics_playback_work_routine(&d.haptics_playback_work);
+	usleep_hook = NULL;
+	assert(hook_fired == 1 && rtp_log_count == 2 && rtp_log[1] == 0x60);
+	assert(d.mbPlayRequested); /* queued replay ready for next worker run */
+
+	/* 3c. Concurrent erase() mid-stream aborts cleanly */
+	assert(play_locked(&idev, 0, 1) == 0);
+	rtp_log_count = sleep_ms_count = 0;
+	hook_action = 3;
+	hook_fired = 0;
+	usleep_hook = rtp_midstream_hook;
+	haptics_playback_work_routine(&d.haptics_playback_work);
+	usleep_hook = NULL;
+	assert(hook_fired == 1 && rtp_log_count == 2 && d.mnEffectType == 0 && !d.mbPlayRequested);
+
+	/* 4. Multi-threaded pthread concurrency stress test: get_command_str vs upload/set_running_effect_id/erase */
+	{
+		struct rtp_stress_ctx ctx = { .d = &d, .idev = &idev, .stop = 0 };
+		pthread_t tid;
+
+		rtp_stress_mode = true;
+		assert(pthread_create(&tid, NULL, rtp_stress_writer_thread, &ctx) == 0);
+		while (!__atomic_load_n(&ctx.stop, __ATOMIC_SEQ_CST))
+			haptics_playback_work_routine(&d.haptics_playback_work);
+		assert(pthread_join(tid, NULL) == 0);
+		haptics_playback_work_routine(&d.haptics_playback_work);
+		rtp_stress_mode = false;
+	}
+
+	destroy_dev(&d, &idev);
+}
+
 int main(void)
 {
 	struct drv2624_data d = {0};
@@ -939,7 +1235,8 @@ int main(void)
 	test_ram_magnitude_and_stale_gain();
 	test_upload_error_and_playback_stop();
 	test_ram_ordering_and_waveform_error();
+	test_new_rtp_replay_concurrency_and_bounds();
 
-	puts("DRV2624 extracted-code tests: GO timeout, fault classification, gain rescaling, RAM magnitude/ordering, non-blocking upload and stop passed");
+	puts("DRV2624 extracted-code tests: GO timeout, fault classification, gain rescaling, RAM magnitude/ordering, NEW_RTP replay/concurrency/bounds, non-blocking upload and stop passed");
 	return 0;
 }

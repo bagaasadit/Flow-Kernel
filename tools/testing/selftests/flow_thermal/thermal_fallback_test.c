@@ -355,17 +355,129 @@ static bool mock_batt_exists;
 static int mock_usb_present;
 static int mock_dc_present;
 static int mock_input_suspend;
-static int mock_charging_enabled;
 static int mock_charging_enabled_rc;
 static int mock_batt_status;
 static int mock_batt_temp_decic;
 static int mock_batt_temp_rc;
+static int mock_batt_psy_changed_calls;
 static struct power_supply_desc mock_usb_desc = { .name = "usb" };
 static struct power_supply_desc mock_dc_desc = { .name = "dc" };
 static struct power_supply_desc mock_batt_desc = { .name = "battery" };
 static struct power_supply mock_usb_psy = { .desc = &mock_usb_desc };
 static struct power_supply mock_dc_psy = { .desc = &mock_dc_desc };
 static struct power_supply mock_batt_psy = { .desc = &mock_batt_desc };
+
+/* Minimal smb5 + VOTE_SET_ANY pmic-voter harness matching drivers/power/supply/qcom/ */
+#define PR_MISC			BIT(2)
+#define USER_VOTER		"USER_VOTER"
+#define DEFAULT_VOTER		"DEFAULT_VOTER"
+#define THERMAL_DAEMON_VOTER	"THERMAL_DAEMON_VOTER"
+#define JEITA_ARB_VOTER		"JEITA_ARB_VOTER"
+#define CHARGING_ENABLE_CMD_REG	0x1042
+#define CHARGING_ENABLE_CMD_BIT	BIT(0)
+#define MOCK_VOTABLE_MAX_CLIENTS 16
+
+#define smblib_dbg(...) do { } while (0)
+#define smblib_err(...) do { } while (0)
+
+struct votable {
+	const char *name;
+	const char *clients[MOCK_VOTABLE_MAX_CLIENTS];
+	bool votes[MOCK_VOTABLE_MAX_CLIENTS];
+	int num_clients;
+	int effective_result;
+	bool voted_on;
+	int (*callback)(struct votable *, void *, int, const char *);
+	void *data;
+};
+
+struct smb_charger {
+	struct votable *chg_disable_votable;
+	struct power_supply *batt_psy;
+};
+
+static u8 mock_hw_chg_enable_reg;
+static int mock_hw_write_rc;
+static struct smb_charger mock_chg;
+
+static void power_supply_changed(struct power_supply *psy)
+{
+	if (psy == &mock_batt_psy)
+		mock_batt_psy_changed_calls++;
+}
+
+static int smblib_masked_write(struct smb_charger *chg, u32 reg, u8 mask, u8 val)
+{
+	(void)chg;
+	assert(reg == CHARGING_ENABLE_CMD_REG);
+	if (mock_hw_write_rc)
+		return mock_hw_write_rc;
+	mock_hw_chg_enable_reg = (u8)((mock_hw_chg_enable_reg & ~mask) |
+				      (val & mask));
+	return 0;
+}
+
+static int mock_votable_client_id(struct votable *v, const char *client)
+{
+	int i;
+
+	for (i = 0; i < v->num_clients; i++) {
+		if (strcmp(v->clients[i], client) == 0)
+			return i;
+	}
+	if (v->num_clients >= MOCK_VOTABLE_MAX_CLIENTS)
+		return -EINVAL;
+	i = v->num_clients++;
+	v->clients[i] = client;
+	v->votes[i] = false;
+	return i;
+}
+
+static bool is_client_vote_enabled(struct votable *v, const char *client)
+{
+	int id;
+
+	if (!v || !client)
+		return false;
+	id = mock_votable_client_id(v, client);
+	if (id < 0)
+		return false;
+	return v->votes[id];
+}
+
+static int vote(struct votable *v, const char *client, bool enabled, int val)
+{
+	int id, i, eff = 0, rc = 0;
+	bool similar;
+
+	(void)val;
+	if (!v || !client)
+		return -EINVAL;
+	id = mock_votable_client_id(v, client);
+	if (id < 0)
+		return id;
+
+	similar = (v->votes[id] == enabled);
+	v->votes[id] = enabled;
+	if (similar && v->voted_on)
+		return 0;
+
+	for (i = 0; i < v->num_clients; i++)
+		eff |= v->votes[i] ? 1 : 0;
+
+	if (!v->voted_on || eff != v->effective_result) {
+		v->effective_result = eff;
+		if (v->callback)
+			rc = v->callback(v, v->data, eff, client);
+	}
+	v->voted_on = true;
+	return rc;
+}
+
+/* Extracted real smb5 chg_disable callback, getter, and setter from smb5-lib.c */
+/* EXTRACT_SMB5 smblib_chg_disable_vote_callback */
+/* EXTRACT_SMB5 smblib_get_prop_battery_charging_enabled */
+/* EXTRACT_SMB5 smblib_set_prop_battery_charging_enabled */
 
 static struct power_supply *power_supply_get_by_name(const char *name)
 {
@@ -412,8 +524,8 @@ static int power_supply_get_property(struct power_supply *psy,
 		if (prop == POWER_SUPPLY_PROP_CHARGING_ENABLED) {
 			if (mock_charging_enabled_rc)
 				return mock_charging_enabled_rc;
-			val->intval = mock_charging_enabled;
-			return 0;
+			return smblib_get_prop_battery_charging_enabled(&mock_chg,
+									val);
 		}
 		if (prop == POWER_SUPPLY_PROP_STATUS) {
 			val->intval = mock_batt_status;
@@ -799,6 +911,7 @@ thermal_zone_device_register(const char *type, int trips, int mask,
 /* TEST HARNESS (split marker for gnu89 compilation check) */
 /* ========================================================================= */
 static struct device_node mock_dt_gpu;
+static struct votable mock_chg_disable_votable;
 
 static void reset_test_env(void)
 {
@@ -858,16 +971,50 @@ static void reset_test_env(void)
 	mock_usb_present = 0;
 	mock_dc_present = 0;
 	mock_input_suspend = 0;
-	mock_charging_enabled = 1;
 	mock_charging_enabled_rc = 0;
 	mock_batt_status = POWER_SUPPLY_STATUS_DISCHARGING;
 	mock_batt_temp_decic = 320;
 	mock_batt_temp_rc = 0;
+	mock_batt_psy_changed_calls = 0;
 	mock_usb_psy.refcount = 0;
 	mock_dc_psy.refcount = 0;
 	mock_batt_psy.refcount = 0;
 
+	mock_hw_chg_enable_reg = 0;
+	mock_hw_write_rc = 0;
+	memset(&mock_chg_disable_votable, 0, sizeof(mock_chg_disable_votable));
+	mock_chg_disable_votable.name = "CHG_DISABLE";
+	mock_chg_disable_votable.callback = smblib_chg_disable_vote_callback;
+	mock_chg_disable_votable.data = &mock_chg;
+	mock_chg.chg_disable_votable = &mock_chg_disable_votable;
+	mock_chg.batt_psy = &mock_batt_psy;
+	assert(vote(mock_chg.chg_disable_votable, DEFAULT_VOTER, false, 0) == 0);
+	assert((mock_hw_chg_enable_reg & CHARGING_ENABLE_CMD_BIT) ==
+	       CHARGING_ENABLE_CMD_BIT);
+
 	mock_num_cdevs = 0;
+}
+
+static int mock_user_set_charging_enabled(int enable)
+{
+	union power_supply_propval val;
+
+	val.intval = enable;
+	return smblib_set_prop_battery_charging_enabled(&mock_chg, &val);
+}
+
+static int mock_user_get_charging_enabled(void)
+{
+	union power_supply_propval val = { -1 };
+
+	assert(smblib_get_prop_battery_charging_enabled(&mock_chg, &val) == 0);
+	return val.intval;
+}
+
+static bool mock_hw_charging_enabled(void)
+{
+	return (mock_hw_chg_enable_reg & CHARGING_ENABLE_CMD_BIT) ==
+	       CHARGING_ENABLE_CMD_BIT;
 }
 
 static int mock_cdev_get_max(struct thermal_cooling_device *cdev,
@@ -891,26 +1038,19 @@ static int mock_cdev_get_cur(struct thermal_cooling_device *cdev,
 static int mock_cdev_set_cur(struct thermal_cooling_device *cdev,
 			     unsigned long state)
 {
-	unsigned long prev = cdev->mock_cur_state;
-
 	cdev->mock_set_calls++;
 	if (cdev->mock_set_rc)
 		return cdev->mock_set_rc;
 	assert(state <= cdev->mock_max_state);
 	cdev->mock_cur_state = state;
 	/*
-	 * Emulate real qpnp-smb5 chg_disable_votable semantics:
-	 * - Entering lvl max votes chg_disable=true -> clears CHARGING_ENABLE_CMD_BIT.
-	 * - Leaving lvl max votes chg_disable=false (true->false) -> sets bit.
-	 * - Moving between non-pause states leaves CHARGING_ENABLE_CMD_BIT untouched
-	 *   (pmic-voter no-op), preserving Flow-Engine Bypass charging_enabled=0.
+	 * Emulate real qpnp-smb5 smblib_set_prop_system_temp_level():
+	 * - Entering lvl max votes chg_disable_votable(THERMAL_DAEMON_VOTER, true).
+	 * - Any lower level votes chg_disable_votable(THERMAL_DAEMON_VOTER, false).
 	 */
-	if (strcmp(cdev->type, "battery") == 0 && cdev->mock_max_state > 0) {
-		if (state == cdev->mock_max_state)
-			mock_charging_enabled = 0;
-		else if (prev == cdev->mock_max_state)
-			mock_charging_enabled = 1;
-	}
+	if (strcmp(cdev->type, "battery") == 0 && cdev->mock_max_state > 0)
+		vote(mock_chg.chg_disable_votable, THERMAL_DAEMON_VOTER,
+		     state == cdev->mock_max_state, 0);
 	return 0;
 }
 
@@ -1451,28 +1591,31 @@ static void test_idle_silent_bypass_and_lifecycle(void)
 	/* 3. Screen OFF + plugged in: charging brake & skin polling activate */
 	mock_usb_present = 1;
 	mock_batt_status = POWER_SUPPLY_STATUS_CHARGING;
-	mock_charging_enabled = 1;
+	assert(mock_user_set_charging_enabled(1) == 0);
 	mock_batt_temp_decic = 466; /* 46.6 C -> PAUSE (lvl 16) */
 	assert(flow_chg_eval_once(fb) == true);
 	assert(batt.mock_cur_state == 16);
 	assert(fb->arb.owns_vote == true);
-	assert(mock_charging_enabled == 0); /* hw chg_disable cleared CHARGING_ENABLE_CMD_BIT */
+	assert(!mock_hw_charging_enabled()); /* hw chg_disable cleared CHARGING_ENABLE_CMD_BIT */
+	assert(mock_user_get_charging_enabled() == 1); /* USER_VOTER remains enabled */
 	assert(tz->polling_delay == FLOW_POLL_MS);
-	/* Re-evaluating while paused stays latched despite charging_enabled==0 (zero oscillation!) */
+	/* Re-evaluating while paused stays latched (zero oscillation!) */
 	assert(flow_chg_eval_once(fb) == true);
 	assert(batt.mock_cur_state == 16);
 	assert(fb->arb.owns_vote == true);
+	assert(!mock_hw_charging_enabled());
 
 	/* 4. Flow-Engine Bypass Charging (input_suspend=1) yields cleanly */
 	mock_input_suspend = 1;
 	assert(flow_chg_eval_once(fb) == false);
 	assert(batt.mock_cur_state == 0);
 	assert(fb->arb.owns_vote == false);
+	assert(mock_hw_charging_enabled());
 	assert(tz->polling_delay == 0);
 
 	/* Bypass disabled -> immediately re-engages protection */
 	mock_input_suspend = 0;
-	mock_charging_enabled = 1;
+	assert(mock_user_set_charging_enabled(1) == 0);
 	mock_batt_temp_decic = 425; /* 42.5 C -> stage 2 (lvl 11) */
 	assert(flow_chg_eval_once(fb) == true);
 	assert(batt.mock_cur_state == 11);
@@ -1483,10 +1626,11 @@ static void test_idle_silent_bypass_and_lifecycle(void)
 	drm_ev.data = &blank;
 	assert(mock_registered_drm_nb->notifier_call(
 		mock_registered_drm_nb, MSM_DRM_EVENT_BLANK, &drm_ev) == NOTIFY_OK);
-	mock_charging_enabled = 0; /* Flow-Engine writes 0 to charging_enabled, input_suspend stays 0 */
+	assert(mock_user_set_charging_enabled(0) == 0); /* Flow-Engine writes 0, input_suspend stays 0 */
 	assert(flow_chg_eval_once(fb) == false);
 	assert(batt.mock_cur_state == 0); /* released usb_icl / fcc thermal vote cleanly */
-	assert(mock_charging_enabled == 0); /* NEVER re-enables charging during Bypass! */
+	assert(mock_user_get_charging_enabled() == 0);
+	assert(!mock_hw_charging_enabled()); /* NEVER re-enables charging during Bypass! */
 	assert(fb->arb.owns_vote == false);
 	assert(tz->polling_delay == FLOW_POLL_MS); /* screen ON -> skin CPU/GPU brake still active! */
 	/* Even at hot gaming temps (45.5 C batt, 50.5 C PCB), charging brake stays dormant during Bypass */
@@ -1494,9 +1638,11 @@ static void test_idle_silent_bypass_and_lifecycle(void)
 	mock_usr_temp = 50500;
 	assert(flow_chg_eval_once(fb) == false);
 	assert(batt.mock_cur_state == 0);
+	assert(!mock_hw_charging_enabled());
 	/* Flow-Engine turns Bypass OFF -> charging_enabled=1 -> immediately protects battery */
 	mock_usr_temp = 35000;
-	mock_charging_enabled = 1;
+	assert(mock_user_set_charging_enabled(1) == 0);
+	assert(mock_hw_charging_enabled());
 	mock_batt_temp_decic = 425;
 	assert(flow_chg_eval_once(fb) == true);
 	assert(batt.mock_cur_state == 11);
@@ -1654,7 +1800,7 @@ static void test_idle_silent_bypass_and_lifecycle(void)
 	tz->ops->unbind(tz, &batt);
 	mock_usb_present = 1;
 	mock_batt_status = POWER_SUPPLY_STATUS_CHARGING;
-	mock_charging_enabled = 1;
+	assert(mock_user_set_charging_enabled(1) == 0);
 	mock_batt_temp_decic = 470;
 	assert(flow_chg_eval_once(fb) == false);
 	assert(batt.mock_cur_state == 0);
@@ -1684,7 +1830,7 @@ static void test_idle_silent_bypass_and_lifecycle(void)
 		batt18.mock_max_state = 10; /* becomes ready later */
 		mock_usb_present = 1;
 		mock_batt_status = POWER_SUPPLY_STATUS_CHARGING;
-		mock_charging_enabled = 1;
+		assert(mock_user_set_charging_enabled(1) == 0);
 		mock_usr_temp = 35000;
 
 		mock_batt_temp_decic = 390;
@@ -1699,17 +1845,20 @@ static void test_idle_silent_bypass_and_lifecycle(void)
 		assert(flow_chg_eval_once(fb) == true && batt18.mock_cur_state == 7);
 		mock_batt_temp_decic = 465;
 		assert(flow_chg_eval_once(fb) == true && batt18.mock_cur_state == 10);
-		assert(mock_charging_enabled == 0); /* paused at lvl max */
+		assert(!mock_hw_charging_enabled()); /* paused at lvl max */
+		assert(mock_user_get_charging_enabled() == 1);
 		assert(flow_chg_eval_once(fb) == true && batt18.mock_cur_state == 10); /* stays latched */
-		/* Cool down to 39.0 C -> returns cleanly to 0 */
+		/* Cool down to 39.0 C -> returns cleanly to 0 and hardware re-enables */
 		mock_batt_temp_decic = 390;
 		assert(flow_chg_eval_once(fb) == true && batt18.mock_cur_state == 0);
-		mock_charging_enabled = 1;
+		assert(mock_hw_charging_enabled());
 		/* PCB 50.0 C pause on 18W -> hits max_state 10 */
 		mock_usr_temp = 50000;
 		assert(flow_chg_eval_once(fb) == true && batt18.mock_cur_state == 10);
+		assert(!mock_hw_charging_enabled());
 		mock_usr_temp = 47000;
 		assert(flow_chg_eval_once(fb) == true && batt18.mock_cur_state == 0);
+		assert(mock_hw_charging_enabled());
 		tz->ops->unbind(tz, &batt18);
 	}
 
@@ -1717,6 +1866,135 @@ static void test_idle_silent_bypass_and_lifecycle(void)
 	assert(mock_dt_ref_delta == 0);
 	assert(mock_psy_ref_delta == 0);
 
+	reset_test_env();
+}
+
+static void test_c1_c2_thermal_pause_flow_engine_coexistence(void)
+{
+	struct thermal_cooling_device batt;
+	struct thermal_zone_device *tz;
+	struct flow_thermal_fallback *fb;
+	int changed_before;
+
+	reset_test_env();
+	init_mock_cdev(&batt, "battery", NULL, 16);
+	mock_cdevs[0] = &batt;
+	mock_num_cdevs = 1;
+	assert(flow_thermal_fallback_init() == 0);
+	tz = mock_registered_skin_tz;
+	fb = tz->devdata;
+
+	mock_usb_present = 1;
+	mock_batt_status = POWER_SUPPLY_STATUS_CHARGING;
+	mock_usr_temp = 36000;
+	mock_batt_temp_decic = 466; /* 46.6 C -> thermal emergency pause */
+
+	/* C1: thermal pause clears hardware bit while charging_enabled stays 1 */
+	assert(flow_chg_eval_once(fb) == true);
+	assert(batt.mock_cur_state == 16);
+	assert(!mock_hw_charging_enabled());
+	assert(mock_user_get_charging_enabled() == 1);
+
+	/* Flow-Engine (want_charge=1) sees charging_enabled==1 -> no write needed;
+	 * even an explicit sysfs write of 1 MUST NOT override THERMAL_DAEMON_VOTER! */
+	changed_before = mock_batt_psy_changed_calls;
+	assert(mock_user_set_charging_enabled(1) == 0);
+	assert(!mock_hw_charging_enabled());
+	assert(mock_user_get_charging_enabled() == 1);
+	assert(mock_batt_psy_changed_calls == changed_before); /* no redundant uevent */
+
+	/* C2 (Flow-Engine Bypass / Charge Limit / Cooldown toggled ON mid-pause):
+	 * Flow-Engine sees charging_enabled (1) != want_charge (0) and writes 0. */
+	changed_before = mock_batt_psy_changed_calls;
+	assert(mock_user_set_charging_enabled(0) == 0);
+	assert(mock_batt_psy_changed_calls == changed_before + 1);
+	assert(mock_user_get_charging_enabled() == 0);
+	assert(!mock_hw_charging_enabled());
+
+	/* flow_thermal_fallback sees charging_enabled==0 even while holding_pause,
+	 * immediately drops lvl 16->0 (releasing usb_icl/fcc for Bypass Gaming),
+	 * while USER_VOTER keeps hardware CHARGING_ENABLE_CMD_BIT == 0! */
+	assert(flow_chg_eval_once(fb) == false);
+	assert(batt.mock_cur_state == 0);
+	assert(fb->arb.owns_vote == false);
+	assert(mock_user_get_charging_enabled() == 0);
+	assert(!mock_hw_charging_enabled()); /* C2: NEVER resumes charging! */
+
+	/* Redundant write of 0 does not spam power_supply_changed */
+	changed_before = mock_batt_psy_changed_calls;
+	assert(mock_user_set_charging_enabled(0) == 0);
+	assert(mock_batt_psy_changed_calls == changed_before);
+	assert(!mock_hw_charging_enabled());
+
+	/* Turn Bypass OFF while battery is STILL at 46.6 C:
+	 * Flow-Engine writes 1 -> power_supply_changed wakes fallback ->
+	 * re-engages lvl 16 pause immediately! */
+	changed_before = mock_batt_psy_changed_calls;
+	assert(mock_user_set_charging_enabled(1) == 0);
+	assert(mock_batt_psy_changed_calls == changed_before + 1);
+	assert(mock_user_get_charging_enabled() == 1);
+	assert(flow_chg_eval_once(fb) == true);
+	assert(batt.mock_cur_state == 16);
+	assert(!mock_hw_charging_enabled());
+
+	/* Cool down to 44.5 C -> drops to stage 4 (lvl 14), hardware resumes */
+	mock_batt_temp_decic = 445;
+	assert(flow_chg_eval_once(fb) == true);
+	assert(batt.mock_cur_state == 14);
+	assert(mock_hw_charging_enabled());
+
+	/* C2 with PCB 50.0 C pause + external thermal-engine holding lvl 16:
+	 * user writes 0 mid-pause, then external drops lvl 16->0 -> stays disabled */
+	mock_batt_temp_decic = 380;
+	mock_usr_temp = 50200;
+	assert(flow_chg_eval_once(fb) == true);
+	assert(batt.mock_cur_state == 16);
+	assert(!mock_hw_charging_enabled());
+	assert(mock_user_set_charging_enabled(0) == 0);
+	/* Even if external daemon releases THERMAL_DAEMON_VOTER directly */
+	assert(vote(mock_chg.chg_disable_votable, THERMAL_DAEMON_VOTER, false, 0) == 0);
+	assert(!mock_hw_charging_enabled());
+	assert(flow_chg_eval_once(fb) == false);
+	assert(batt.mock_cur_state == 0);
+	assert(!mock_hw_charging_enabled());
+	assert(mock_user_set_charging_enabled(1) == 0);
+	assert(mock_hw_charging_enabled());
+
+	/* JEITA hardware protection cannot be bypassed by charging_enabled=1,
+	 * and releasing JEITA while USER_VOTER=true keeps hardware disabled */
+	assert(vote(mock_chg.chg_disable_votable, JEITA_ARB_VOTER, true, 0) == 0);
+	assert(!mock_hw_charging_enabled());
+	assert(mock_user_set_charging_enabled(1) == 0);
+	assert(!mock_hw_charging_enabled());
+	assert(mock_user_set_charging_enabled(0) == 0);
+	assert(vote(mock_chg.chg_disable_votable, JEITA_ARB_VOTER, false, 0) == 0);
+	assert(!mock_hw_charging_enabled());
+	assert(mock_user_set_charging_enabled(1) == 0);
+	assert(mock_hw_charging_enabled());
+
+	/* Boundary/error checks: invalid values, NULL votable, I2C write failure */
+	changed_before = mock_batt_psy_changed_calls;
+	assert(mock_user_set_charging_enabled(2) == -EINVAL);
+	assert(mock_user_set_charging_enabled(-1) == -EINVAL);
+	assert(mock_batt_psy_changed_calls == changed_before);
+	assert(mock_hw_charging_enabled());
+
+	mock_hw_write_rc = -EIO;
+	assert(mock_user_set_charging_enabled(0) == -EIO);
+	assert(mock_batt_psy_changed_calls == changed_before);
+	mock_hw_write_rc = 0;
+	assert(mock_user_set_charging_enabled(1) == 0);
+
+	{
+		struct smb_charger no_votable = { 0 };
+		union power_supply_propval v = { 1 };
+
+		assert(smblib_get_prop_battery_charging_enabled(&no_votable, &v) == -EINVAL);
+		assert(smblib_set_prop_battery_charging_enabled(&no_votable, &v) == -EINVAL);
+	}
+
+	assert(mock_dt_ref_delta == 0);
+	assert(mock_psy_ref_delta == 0);
 	reset_test_env();
 }
 
@@ -1728,8 +2006,9 @@ int main(void)
 	test_charging_hysteresis_and_scaling();
 	test_charging_arbitration_and_thermal_engine_coexistence();
 	test_idle_silent_bypass_and_lifecycle();
-	printf("flow_thermal_fallback extracted-code tests: DT gate, of-thermal calibration, "
+	test_c1_c2_thermal_pause_flow_engine_coexistence();
+	printf("flow_thermal_fallback + smb5 C1/C2 extracted-code tests: DT gate, of-thermal calibration, "
 	       "step_wise +1.5C skin sweep (Gold/GPU/Silver), 33W/18W/generic charging brake, "
-	       "thermal-engine arbitration, Flow-Engine bypass, and idle-silent Deep Sleep passed\n");
+	       "thermal-engine arbitration, Flow-Engine bypass/C1/C2 votable coexistence, and idle-silent Deep Sleep passed\n");
 	return 0;
 }
