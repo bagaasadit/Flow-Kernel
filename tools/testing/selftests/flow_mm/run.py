@@ -70,14 +70,17 @@ def run_c_tests() -> None:
         tmp_path = Path(tmp)
 
         # Verify extracted kernel code compiles strictly under Linux 4.14 gnu89 flags
+        # for both default (MEMCG=1, LRU_GEN=1) and disabled (MEMCG=0, LRU_GEN=0) configs
         gnu89_c = tmp_path / "vmscan_pass1_gnu89.c"
         gnu89_c.write_text(
             code.split("/* TEST HARNESS (split marker for gnu89 compilation check) */")[0]
         )
-        subprocess.run(
-            [cc, *gnu89_flags, str(gnu89_c), "-o", str(tmp_path / "vmscan_pass1_gnu89.o")],
-            check=True,
-        )
+        for cfg_flags in ([], ["-DCONFIG_MEMCG=0", "-DCONFIG_LRU_GEN=0"]):
+            subprocess.run(
+                [cc, *gnu89_flags, *cfg_flags, str(gnu89_c),
+                 "-o", str(tmp_path / "vmscan_pass1_gnu89.o")],
+                check=True,
+            )
 
         # Compile and run full ASan+UBSan test suite
         cfile = tmp_path / "vmscan_pass1_test.c"
@@ -107,21 +110,28 @@ def run_source_invariants() -> None:
     adj_fn = extract_function(memcg_src, "mem_cgroup_reclaim_adj")
     assert "subtree_control" not in adj_fn and "css_has_online_children" not in adj_fn
 
-    # F-M1 #1: Direct reclaim must not run Pass 1
+    # F-M1 #1: Direct reclaim must not run Pass 1, and should_continue_reclaim has no dead Pass-1 guard
     shrink_zones_fn = extract_function(vmscan_src, "shrink_zones")
     do_try_fn = extract_function(vmscan_src, "do_try_to_free_pages")
+    should_cont_fn = extract_function(vmscan_src, "should_continue_reclaim")
     assert "protect_reclaim" not in shrink_zones_fn, "shrink_zones must bypass M4a Pass 1"
     assert "protect_reclaim" not in do_try_fn, "do_try_to_free_pages must bypass M4a Pass 1"
+    assert "protect_reclaim" not in should_cont_fn, "should_continue_reclaim must not carry dead Pass-1 code"
 
-    # F-M1 #2: Global shrink_slab must run during Pass 1
+    # F-M1 #2: Global and unprotected-memcg shrink_slab must run during Pass 1
     shrink_node_fn = extract_function(vmscan_src, "shrink_node")
     assert re.search(
         r"if \(global_reclaim\(sc\)\)\s*\n\s*shrink_slab\(sc->gfp_mask,\s*pgdat->node_id,\s*NULL,",
         shrink_node_fn,
     ), "shrink_node must run global shrink_slab during Pass 1"
+    assert re.search(
+        r"if \(memcg\)\s*\n\s*shrink_slab\(sc->gfp_mask,\s*pgdat->node_id,\s*\n?\s*memcg,",
+        shrink_node_fn,
+    ), "shrink_node must run per-memcg shrink_slab on unprotected memcgs during Pass 1"
     assert "global_reclaim(sc) && !sc->protect_reclaim" not in shrink_node_fn
+    assert "memcg && !sc->protect_reclaim" not in shrink_node_fn
 
-    # F-M1 #3: balance_pgdat WMARK_LOW + order bail-out + memcg_low_skipped reset
+    # F-M1 #3: balance_pgdat WMARK_LOW + order bail-out + anti-freeze LRU check + memcg_low_skipped reset
     wmark_fn = extract_function(vmscan_src, "pgdat_wmark_ok")
     balanced_fn = extract_function(vmscan_src, "pgdat_balanced")
     balance_fn = extract_function(vmscan_src, "balance_pgdat")
@@ -131,9 +141,13 @@ def run_source_invariants() -> None:
     assert "PAGE_ALLOC_COSTLY_ORDER" in balance_fn
     assert "sc.order > 0" in balance_fn
     assert "sc.memcg_low_skipped = 0;" in balance_fn
+    assert "!sc.protect_lru_reclaimed" in balance_fn
 
-    # F-M1 #4: protect_has_eligible uses reclaim_pass1_memcg_eligible()
+    # F-M1 #4: exact TTL tracking in lru_gen_shrink_lruvec + reclaim_pass1_memcg_eligible()
+    ttl_shrink_fn = extract_function(vmscan_src, "lru_gen_shrink_lruvec")
+    assert "sc->protect_ttl_skipped = 1;" in ttl_shrink_fn
     assert "reclaim_pass1_memcg_eligible(" in shrink_node_fn
+    assert "sc->protect_lru_reclaimed = 1;" in shrink_node_fn
     assert "lru_pages >= (1UL << RECLAIM_PASS1_MIN_PRIORITY)" not in shrink_node_fn
 
     print("mm/vmscan M4a-Hardened F-M1 source invariants passed")

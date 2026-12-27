@@ -129,6 +129,8 @@ struct scan_control {
 	/* Two-pass oom_score_adj-aware reclaim (1 = Pass 1 active, 0 = full/Pass 2) */
 	unsigned int protect_reclaim:1;
 	unsigned int protect_has_eligible:1;
+	unsigned int protect_lru_reclaimed:1;
+	unsigned int protect_ttl_skipped:1;
 	int protect_adj;
 
 	/* Incremented by the number of inactive pages that were scanned */
@@ -271,24 +273,28 @@ static inline bool memcg_reclaim_protected(struct scan_control *sc,
 
 /*
  * Keep Pass 1 alive for an unprotected memcg only when it actually reclaimed
- * pages, or when lowering priority within Pass 1 can still unlock it (below
- * the current priority's shift threshold or gated by MGLRU min_ttl_ms above
- * DEF_PRIORITY - 3) with zero pages scanned so far. Empty/parent or pinned
- * memcgs that yield zero reclaimed pages at or below their scan threshold
- * (and always at RECLAIM_PASS1_MIN_PRIORITY) will not pin Pass 1 open.
+ * LRU pages, or when lowering priority within Pass 1 can still unlock it:
+ *   - blocked by MGLRU lru_gen_ttl_protected() (lifts at DEF_PRIORITY - 3),
+ *   - below the current priority's shift threshold (>= 1UL << prio 8), or
+ *   - actively scanned/sorted pages (e.g. MGLRU sort_page() / PageReferenced
+ *     promotion of the first 32-page cluster at prio 12..9) so cold pages
+ *     behind the promoted head are not abandoned prematurely.
+ * At RECLAIM_PASS1_MIN_PRIORITY (prio 8), zero-reclaimed memcgs never keep
+ * Pass 1 pinned open, and empty/skipped memcgs that neither hit TTL nor
+ * scanned any pages exit on Round 1.
  */
 static inline bool reclaim_pass1_memcg_eligible(const struct scan_control *sc,
 						unsigned long lru_pages,
 						unsigned long reclaimed,
-						unsigned long scanned)
+						unsigned long scanned,
+						bool ttl_skipped)
 {
 	if (reclaimed)
 		return true;
 	if (sc->priority <= RECLAIM_PASS1_MIN_PRIORITY ||
-	    lru_pages < (1UL << RECLAIM_PASS1_MIN_PRIORITY) || scanned)
+	    lru_pages < (1UL << RECLAIM_PASS1_MIN_PRIORITY))
 		return false;
-	return lru_pages < (1UL << sc->priority) ||
-	       (lru_gen_enabled() && sc->priority > DEF_PRIORITY - 3);
+	return ttl_skipped || scanned || lru_pages < (1UL << sc->priority);
 }
 
 /*
@@ -4441,8 +4447,11 @@ static unsigned long lru_gen_shrink_lruvec(struct lruvec *lruvec, struct scan_co
 		if (nr_to_scan < (long)SWAP_CLUSTER_MAX)
 			break;
 
-		if (lru_gen_ttl_protected(lruvec, sc, swappiness))
+		if (lru_gen_ttl_protected(lruvec, sc, swappiness)) {
+			if (sc->protect_reclaim)
+				sc->protect_ttl_skipped = 1;
 			break;
+		}
 
 		scanned += nr_to_scan;
 
@@ -5394,9 +5403,6 @@ static inline bool should_continue_reclaim(struct pglist_data *pgdat,
 	if (!in_reclaim_compaction(sc))
 		return false;
 
-	if (sc->protect_reclaim && !nr_reclaimed)
-		return false;
-
 	/* Consider stopping depending on scan and reclaim activity */
 	if (sc->gfp_mask & __GFP_RETRY_MAYFAIL) {
 		/*
@@ -5494,15 +5500,23 @@ static bool shrink_node(pg_data_t *pgdat, struct scan_control *sc)
 
 			reclaimed = sc->nr_reclaimed;
 			scanned = sc->nr_scanned;
+			sc->protect_ttl_skipped = 0;
 			shrink_node_memcg(pgdat, memcg, sc, &lru_pages);
 			node_lru_pages += lru_pages;
-			if (sc->protect_reclaim &&
-			    reclaim_pass1_memcg_eligible(sc, lru_pages,
-							 sc->nr_reclaimed - reclaimed,
-							 sc->nr_scanned - scanned))
-				sc->protect_has_eligible = 1;
+			if (sc->protect_reclaim) {
+				unsigned long memcg_reclaimed =
+					sc->nr_reclaimed - reclaimed;
 
-			if (memcg && !sc->protect_reclaim)
+				if (memcg_reclaimed)
+					sc->protect_lru_reclaimed = 1;
+				if (reclaim_pass1_memcg_eligible(sc, lru_pages,
+						memcg_reclaimed,
+						sc->nr_scanned - scanned,
+						sc->protect_ttl_skipped))
+					sc->protect_has_eligible = 1;
+			}
+
+			if (memcg)
 				shrink_slab(sc->gfp_mask, pgdat->node_id,
 					    memcg, sc->priority);
 
@@ -6307,6 +6321,8 @@ retry_pass2:
 		/* Call soft limit reclaim before calling shrink_node. */
 		sc.nr_scanned = 0;
 		sc.protect_has_eligible = 0;
+		sc.protect_lru_reclaimed = 0;
+		sc.protect_ttl_skipped = 0;
 		if (!sc.protect_reclaim) {
 			nr_soft_scanned = 0;
 			nr_soft_reclaimed = mem_cgroup_soft_limit_reclaim(pgdat,
@@ -6347,9 +6363,11 @@ retry_pass2:
 				break;
 			if (sc.priority > RECLAIM_PASS1_MIN_PRIORITY) {
 				if (raise_priority ||
+				    !sc.protect_lru_reclaimed ||
 				    nr_reclaimed < SWAP_CLUSTER_MAX)
 					sc.priority--;
-			} else if (nr_reclaimed < SWAP_CLUSTER_MAX) {
+			} else if (!sc.protect_lru_reclaimed ||
+				   nr_reclaimed < SWAP_CLUSTER_MAX) {
 				break;
 			}
 			continue;
@@ -6362,6 +6380,9 @@ retry_pass2:
 	if (pass1) {
 		pass1 = false;
 		sc.protect_reclaim = 0;
+		sc.protect_has_eligible = 0;
+		sc.protect_lru_reclaimed = 0;
+		sc.protect_ttl_skipped = 0;
 		sc.memcg_low_skipped = 0;
 		sc.priority = DEF_PRIORITY;
 		sc.may_writepage = !laptop_mode;

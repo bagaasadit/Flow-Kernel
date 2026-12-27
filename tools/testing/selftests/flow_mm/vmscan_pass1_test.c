@@ -5,8 +5,9 @@
  *
  * Everything above the TEST HARNESS split marker is compiled strictly with
  * Linux 4.14 gnu89 flags (-Wdeclaration-after-statement -Werror=strict-prototypes
- * -Werror=incompatible-pointer-types -Werror=implicit-int -Werror) before the
- * full ASan+UBSan binary is built and executed.
+ * -Werror=incompatible-pointer-types -Werror=implicit-int -Werror) — under both
+ * CONFIG_MEMCG=1/CONFIG_LRU_GEN=1 and CONFIG_MEMCG=0/CONFIG_LRU_GEN=0 — before
+ * the full ASan+UBSan binary is built and executed.
  */
 #include <assert.h>
 #include <stdbool.h>
@@ -18,8 +19,12 @@
 typedef unsigned int gfp_t;
 typedef unsigned long nodemask_t;
 
+#ifndef CONFIG_MEMCG
 #define CONFIG_MEMCG 1
+#endif
+#ifndef CONFIG_LRU_GEN
 #define CONFIG_LRU_GEN 1
+#endif
 #define CONFIG_COMPACTION 1
 #define IS_ENABLED(x) (x)
 #define READ_ONCE(x) (*(const volatile __typeof__(x) *)&(x))
@@ -35,15 +40,29 @@ typedef unsigned long nodemask_t;
 #define SWAP_CLUSTER_MAX 32UL
 #define PAGE_ALLOC_COSTLY_ORDER 3
 
+#define ANON_AND_FILE 2
+#define MAX_NR_GENS 4
+
 #define GFP_KERNEL 0x10U
 #define __GFP_HIGHMEM 0x02U
 #define __GFP_HARDWALL 0x04U
+#define __GFP_RETRY_MAYFAIL 0x08U
 
 #define ALLOCSTALL 1
 #define PAGEOUTRUN 2
 #define MEMCG_LOW 3
+#define NR_INACTIVE_FILE 4
+#define NR_INACTIVE_ANON 5
 
 #define max(a, b) ((a) > (b) ? (a) : (b))
+#define msecs_to_jiffies(ms) (ms)
+#define time_is_before_eq_jiffies(a) ((long)(mock_jiffies - (a)) >= 0)
+#define lru_gen_from_seq(seq) ((int)((seq) % MAX_NR_GENS))
+#define DEFINE_MIN_SEQ() \
+	unsigned long min_seq[ANON_AND_FILE] = { \
+		READ_ONCE(lruvec->evictable.min_seq[0]), \
+		READ_ONCE(lruvec->evictable.min_seq[1]), \
+	}
 
 enum zone_type {
 	ZONE_DMA = 0,
@@ -58,21 +77,49 @@ enum zone_watermarks {
 	NR_WMARK = 3,
 };
 
+enum compact_result {
+	COMPACT_SKIPPED = 0,
+	COMPACT_CONTINUE = 1,
+	COMPACT_SUCCESS = 2,
+};
+
+struct blk_plug {
+	int dummy;
+};
+
 struct cgroup_subsys_state {
 	unsigned int flags;
 };
 
+struct lrugen {
+	unsigned long min_seq[ANON_AND_FILE];
+	unsigned long timestamps[MAX_NR_GENS];
+};
+
+struct mem_cgroup;
+struct pglist_data;
+
+struct lruvec {
+	struct lrugen evictable;
+	struct mem_cgroup *memcg;
+	struct pglist_data *pgdat;
+};
+
 struct mem_cgroup {
 	struct cgroup_subsys_state css;
+	struct lruvec lruvec;
 	short reclaim_oom_adj;
 	bool is_root;
 	bool is_low;
 	const char *name;
-	/* Simulation parameters for shrink_node_memcg mock */
+	/* Simulation parameters for MGLRU / legacy LRU mocks */
 	unsigned long lru_pages;
-	unsigned long min_ttl_active;
 	bool unreclaimable;
 	bool skip_all_unscanned;
+	/* Number of initial scan_pages() clusters sorted/promoted (PGREFILL) with 0 reclaimed */
+	int pgreffill_only_clusters;
+	/* Override scanned delta for testing raise_priority == false scenarios */
+	unsigned long forced_scan_delta;
 	unsigned long max_reclaim_per_call;
 	/* Telemetry */
 	unsigned long shrink_calls;
@@ -80,6 +127,8 @@ struct mem_cgroup {
 	unsigned long pass2_shrink_calls;
 	unsigned long pages_reclaimed_pass1;
 	unsigned long pages_reclaimed_pass2;
+	unsigned long memcg_slab_pass1_calls;
+	unsigned long memcg_slab_pass2_calls;
 };
 
 struct scan_control {
@@ -99,6 +148,8 @@ struct scan_control {
 	unsigned int compaction_ready:1;
 	unsigned int protect_reclaim:1;
 	unsigned int protect_has_eligible:1;
+	unsigned int protect_lru_reclaimed:1;
+	unsigned int protect_ttl_skipped:1;
 	int protect_adj;
 	unsigned long nr_scanned;
 	unsigned long nr_reclaimed;
@@ -111,8 +162,6 @@ struct reclaim_state {
 struct task_struct {
 	struct reclaim_state *reclaim_state;
 };
-
-struct pglist_data;
 
 struct zone {
 	struct pglist_data *zone_pgdat;
@@ -150,10 +199,13 @@ struct zonelist {
 
 /* Global kernel state mocks */
 static int sysctl_reclaim_protect_adj = 900;
+static unsigned long lru_gen_min_ttl_ms = 2000;
+static unsigned long mock_jiffies = 10000;
 static int laptop_mode;
 static int buffer_heads_over_limit;
 static bool mock_memcg_disabled;
 static bool mock_lru_gen_enabled = true;
+static bool mock_memcg_kmem_enabled;
 static struct task_struct mock_current_task;
 static struct task_struct *current = &mock_current_task;
 
@@ -174,6 +226,7 @@ struct harness_stats {
 	int global_slab_pass2_calls;
 	int memcg_slab_calls;
 	int memcg_slab_pass1_calls;
+	int memcg_slab_pass2_calls;
 	int shrink_node_calls;
 	int shrink_node_pass1_calls;
 	int shrink_node_pass2_calls;
@@ -197,9 +250,13 @@ struct harness_stats {
 static struct harness_stats stats;
 static unsigned long mock_slab_reclaim_per_call;
 static unsigned long mock_slab_free_pages_per_call;
+static unsigned long mock_memcg_slab_reclaim_per_call;
 static bool mock_freeze_after_round;
 static int mock_freeze_round_target;
 static bool mock_compaction_ready_val;
+static enum compact_result mock_compaction_suitable_val = COMPACT_CONTINUE;
+static pg_data_t *active_pgdat;
+static bool current_shrink_in_pass1;
 static void (*mock_after_shrink_hook)(pg_data_t *pgdat, struct scan_control *sc, int call_idx);
 
 static inline bool mem_cgroup_disabled(void)
@@ -227,6 +284,66 @@ static inline bool global_reclaim(struct scan_control *sc)
 static inline bool lru_gen_enabled(void)
 {
 	return mock_lru_gen_enabled;
+}
+
+static inline bool memcg_kmem_enabled(void)
+{
+	return mock_memcg_kmem_enabled;
+}
+
+static inline struct mem_cgroup *lruvec_memcg(struct lruvec *lruvec)
+{
+	return lruvec ? lruvec->memcg : NULL;
+}
+
+static inline struct lruvec *mem_cgroup_lruvec(pg_data_t *pgdat,
+					       struct mem_cgroup *memcg)
+{
+	memcg->lruvec.pgdat = pgdat;
+	memcg->lruvec.memcg = memcg;
+	return &memcg->lruvec;
+}
+
+static inline void blk_start_plug(struct blk_plug *plug)
+{
+	plug->dummy = 1;
+}
+
+static inline void blk_finish_plug(struct blk_plug *plug)
+{
+	plug->dummy = 0;
+}
+
+static inline void cond_resched(void)
+{
+}
+
+static inline bool gfp_compaction_allowed(gfp_t gfp_mask)
+{
+	(void)gfp_mask;
+	return true;
+}
+
+static inline unsigned long node_page_state(pg_data_t *pgdat, int item)
+{
+	(void)pgdat;
+	(void)item;
+	return 0;
+}
+
+static inline long get_nr_swap_pages(void)
+{
+	return 10000;
+}
+
+static inline enum compact_result compaction_suitable(struct zone *zone, int order,
+						      int alloc_flags, int classzone_idx)
+{
+	(void)zone;
+	(void)order;
+	(void)alloc_flags;
+	(void)classzone_idx;
+	return mock_compaction_suitable_val;
 }
 
 /* EXTRACT_MEMCONTROL mem_cgroup_reclaim_adj */
@@ -279,40 +396,58 @@ static void memcg_memory_event(struct mem_cgroup *memcg, int ev)
 		stats.memcg_low_events++;
 }
 
-static void shrink_node_memcg(pg_data_t *pgdat, struct mem_cgroup *memcg,
-			      struct scan_control *sc, unsigned long *lru_pages)
+static int get_swappiness(struct lruvec *lruvec)
 {
-	unsigned long eligible = memcg->lru_pages;
-	unsigned long nr_to_scan;
+	(void)lruvec;
+	return 100;
+}
+
+static long get_nr_to_scan(struct lruvec *lruvec, struct scan_control *sc,
+			   int swappiness, unsigned long *eligible)
+{
+	struct mem_cgroup *memcg = lruvec_memcg(lruvec);
+	unsigned long nr;
+
+	(void)swappiness;
+	*eligible = memcg->lru_pages;
+	nr = memcg->lru_pages >> sc->priority;
+	if (!nr)
+		return 0;
+	return (long)((nr + SWAP_CLUSTER_MAX - 1) & ~(SWAP_CLUSTER_MAX - 1));
+}
+
+static bool evict_pages(struct lruvec *lruvec, struct scan_control *sc,
+			int swappiness, long *nr_to_scan)
+{
+	struct mem_cgroup *memcg = lruvec_memcg(lruvec);
+	pg_data_t *pgdat = lruvec->pgdat;
+	unsigned long scan_budget = (unsigned long)*nr_to_scan;
 	unsigned long reclaimed = 0;
 
-	memcg->shrink_calls++;
-	if (sc->protect_reclaim)
-		memcg->pass1_shrink_calls++;
-	else
-		memcg->pass2_shrink_calls++;
+	(void)swappiness;
+	if (memcg->skip_all_unscanned) {
+		*nr_to_scan = 0;
+		return false;
+	}
 
-	*lru_pages = eligible;
+	/* Model MGLRU sort_page() PGREFILL / PageReferenced promotion on initial clusters */
+	if (memcg->pgreffill_only_clusters > 0) {
+		memcg->pgreffill_only_clusters--;
+		sc->nr_scanned += memcg->forced_scan_delta ?
+				  memcg->forced_scan_delta : scan_budget;
+		*nr_to_scan = 0;
+		return false;
+	}
 
-	/* Model MGLRU get_nr_to_scan() shift threshold + min_ttl_ms */
-	if (eligible >> sc->priority == 0)
-		return;
+	sc->nr_scanned += memcg->forced_scan_delta ?
+			  memcg->forced_scan_delta : scan_budget;
 
-	if (lru_gen_enabled() && memcg->min_ttl_active && sc->priority > DEF_PRIORITY - 3)
-		return;
+	if (memcg->unreclaimable) {
+		*nr_to_scan = 0;
+		return false;
+	}
 
-	nr_to_scan = ((eligible >> sc->priority) + SWAP_CLUSTER_MAX - 1) &
-		     ~(SWAP_CLUSTER_MAX - 1);
-
-	if (memcg->skip_all_unscanned)
-		return;
-
-	sc->nr_scanned += nr_to_scan;
-
-	if (memcg->unreclaimable)
-		return;
-
-	reclaimed = nr_to_scan;
+	reclaimed = scan_budget;
 	if (memcg->max_reclaim_per_call && reclaimed > memcg->max_reclaim_per_call)
 		reclaimed = memcg->max_reclaim_per_call;
 	if (reclaimed > memcg->lru_pages)
@@ -325,31 +460,76 @@ static void shrink_node_memcg(pg_data_t *pgdat, struct mem_cgroup *memcg,
 		memcg->pages_reclaimed_pass1 += reclaimed;
 	else
 		memcg->pages_reclaimed_pass2 += reclaimed;
+
+	*nr_to_scan = 0;
+	return false;
+}
+
+/* EXTRACT_VMSCAN lru_gen_ttl_protected */
+
+/* EXTRACT_VMSCAN lru_gen_shrink_lruvec */
+
+static void shrink_node_memcg(pg_data_t *pgdat, struct mem_cgroup *memcg,
+			      struct scan_control *sc, unsigned long *lru_pages)
+{
+	struct lruvec *lruvec = mem_cgroup_lruvec(pgdat, memcg);
+	unsigned long eligible = memcg->lru_pages;
+	long nr_to_scan;
+
+	memcg->shrink_calls++;
+	if (sc->protect_reclaim)
+		memcg->pass1_shrink_calls++;
+	else
+		memcg->pass2_shrink_calls++;
+
+	if (lru_gen_enabled()) {
+		*lru_pages = lru_gen_shrink_lruvec(lruvec, sc);
+		return;
+	}
+
+	/* Legacy LRU path when lru_gen_enabled() == false */
+	*lru_pages = eligible;
+	nr_to_scan = get_nr_to_scan(lruvec, sc, 100, &eligible);
+	if (nr_to_scan < (long)SWAP_CLUSTER_MAX)
+		return;
+	evict_pages(lruvec, sc, 100, &nr_to_scan);
 	*lru_pages = memcg->lru_pages;
 }
 
 static unsigned long shrink_slab(gfp_t gfp_mask, int nid,
 				 struct mem_cgroup *memcg, int priority)
 {
+	bool in_pass1 = current_shrink_in_pass1;
+
 	(void)gfp_mask;
 	(void)nid;
 	(void)priority;
 	if (!memcg) {
 		stats.global_slab_calls++;
-		if (stats.shrink_node_calls > 0 &&
-		    stats.pass1_history[stats.shrink_node_calls - 1])
+		if (in_pass1)
 			stats.global_slab_pass1_calls++;
 		else
 			stats.global_slab_pass2_calls++;
 		if (current->reclaim_state)
 			current->reclaim_state->reclaimed_slab += mock_slab_reclaim_per_call;
+		if (mock_slab_free_pages_per_call && active_pgdat)
+			active_pgdat->node_zones[ZONE_NORMAL].free_pages +=
+				mock_slab_free_pages_per_call;
 		return mock_slab_reclaim_per_call;
 	}
+	if (!memcg_kmem_enabled() || !mem_cgroup_online(memcg))
+		return 0;
 	stats.memcg_slab_calls++;
-	if (stats.shrink_node_calls > 0 &&
-	    stats.pass1_history[stats.shrink_node_calls - 1])
+	if (in_pass1) {
 		stats.memcg_slab_pass1_calls++;
-	return 0;
+		memcg->memcg_slab_pass1_calls++;
+	} else {
+		stats.memcg_slab_pass2_calls++;
+		memcg->memcg_slab_pass2_calls++;
+	}
+	if (current->reclaim_state)
+		current->reclaim_state->reclaimed_slab += mock_memcg_slab_reclaim_per_call;
+	return mock_memcg_slab_reclaim_per_call;
 }
 
 static void vmpressure(gfp_t gfp_mask, struct mem_cgroup *memcg, bool tree,
@@ -372,21 +552,6 @@ static void vmpressure_prio(gfp_t gfp_mask, struct mem_cgroup *memcg,
 	(void)prio;
 	(void)order;
 	stats.vmpressure_prio_count++;
-}
-
-static bool should_continue_reclaim(pg_data_t *pgdat, unsigned long nr_reclaimed,
-				    unsigned long nr_scanned, struct scan_control *sc)
-{
-	(void)nr_reclaimed;
-	(void)nr_scanned;
-	if (stats.shrink_node_calls < 64) {
-		stats.prio_history[stats.prio_history_len++] = sc->priority;
-	}
-	if (mock_slab_free_pages_per_call && global_reclaim(sc))
-		pgdat->node_zones[ZONE_NORMAL].free_pages += mock_slab_free_pages_per_call;
-	if (mock_after_shrink_hook)
-		mock_after_shrink_hook(pgdat, sc, stats.shrink_node_calls);
-	return false;
 }
 
 static bool cpuset_zone_allowed(struct zone *zone, gfp_t gfp_mask)
@@ -461,11 +626,12 @@ static unsigned long high_wmark_pages(struct zone *zone)
 	return zone->watermark[WMARK_HIGH];
 }
 
+/* Matches real mm/page_alloc.c:__zone_watermark_ok() strict > semantics (<= fails) */
 static bool zone_watermark_ok_safe(struct zone *z, unsigned int order,
 				   unsigned long mark, int classzone_idx)
 {
 	(void)classzone_idx;
-	if (z->free_pages < mark)
+	if (z->free_pages <= mark)
 		return false;
 	if (order > 0 && (int)order > z->high_order_ok_max)
 		return false;
@@ -506,7 +672,7 @@ static bool waitqueue_active(int *wq)
 
 static bool allow_direct_reclaim(pg_data_t *pgdat)
 {
-	return pgdat->node_zones[ZONE_NORMAL].free_pages >=
+	return pgdat->node_zones[ZONE_NORMAL].free_pages >
 	       pgdat->node_zones[ZONE_NORMAL].watermark[WMARK_LOW];
 }
 
@@ -528,13 +694,23 @@ static bool kthread_should_stop(void)
 	return false;
 }
 
+/* EXTRACT_VMSCAN in_reclaim_compaction */
+
+/* EXTRACT_VMSCAN should_continue_reclaim */
+
 /* Wrapper hook to record Pass 1 vs Pass 2 invocation count around real shrink_node */
 static bool real_shrink_node(pg_data_t *pgdat, struct scan_control *sc);
 
 static bool shrink_node_tracked(pg_data_t *pgdat, struct scan_control *sc)
 {
-	if (stats.shrink_node_calls < 64)
+	bool ret;
+
+	active_pgdat = pgdat;
+	current_shrink_in_pass1 = !!sc->protect_reclaim;
+	if (stats.shrink_node_calls < 64) {
 		stats.pass1_history[stats.shrink_node_calls] = sc->protect_reclaim ? 1 : 0;
+		stats.prio_history[stats.prio_history_len++] = sc->priority;
+	}
 	stats.shrink_node_calls++;
 	if (sc->protect_reclaim) {
 		stats.shrink_node_pass1_calls++;
@@ -543,7 +719,11 @@ static bool shrink_node_tracked(pg_data_t *pgdat, struct scan_control *sc)
 			stats.pass2_entry_memcg_low_skipped = sc->memcg_low_skipped;
 		stats.shrink_node_pass2_calls++;
 	}
-	return real_shrink_node(pgdat, sc);
+	ret = real_shrink_node(pgdat, sc);
+	current_shrink_in_pass1 = false;
+	if (mock_after_shrink_hook)
+		mock_after_shrink_hook(pgdat, sc, stats.shrink_node_calls);
+	return ret;
 }
 
 #define shrink_node real_shrink_node
@@ -580,16 +760,23 @@ static void reset_env(unsigned long free_pages)
 	memset(&test_reclaim_state, 0, sizeof(test_reclaim_state));
 
 	sysctl_reclaim_protect_adj = 900;
+	lru_gen_min_ttl_ms = 2000;
+	mock_jiffies = 10000;
 	laptop_mode = 0;
 	buffer_heads_over_limit = 0;
 	mock_memcg_disabled = false;
 	mock_lru_gen_enabled = true;
+	mock_memcg_kmem_enabled = false;
 	mock_slab_reclaim_per_call = 0;
 	mock_slab_free_pages_per_call = 0;
+	mock_memcg_slab_reclaim_per_call = 0;
 	mock_freeze_after_round = false;
 	mock_freeze_round_target = 0;
 	mock_compaction_ready_val = false;
+	mock_compaction_suitable_val = COMPACT_CONTINUE;
 	mock_after_shrink_hook = NULL;
+	active_pgdat = &test_pgdat;
+	current_shrink_in_pass1 = false;
 
 	test_pgdat.node_id = 0;
 	test_pgdat.node_zones[ZONE_DMA].zone_pgdat = &test_pgdat;
@@ -612,6 +799,7 @@ static struct mem_cgroup *add_memcg(const char *name, bool is_root, bool online,
 				    short adj, unsigned long lru_pages)
 {
 	struct mem_cgroup *m;
+	int i;
 
 	assert(mock_memcg_count < MAX_MOCK_MEMCGS);
 	m = &mock_memcgs[mock_memcg_count++];
@@ -621,7 +809,21 @@ static struct mem_cgroup *add_memcg(const char *name, bool is_root, bool online,
 	m->css.flags = online ? CSS_ONLINE : 0;
 	m->reclaim_oom_adj = adj;
 	m->lru_pages = lru_pages;
+	m->lruvec.memcg = m;
+	m->lruvec.pgdat = &test_pgdat;
+	/* Default: old generations (TTL expired: timestamp=1000, jiffies=10000, ttl=2000) */
+	for (i = 0; i < MAX_NR_GENS; i++)
+		m->lruvec.evictable.timestamps[i] = 1000;
 	return m;
+}
+
+static void set_memcg_ttl_active(struct mem_cgroup *m, bool active)
+{
+	int i;
+	unsigned long ts = active ? (mock_jiffies - 500) : 1000;
+
+	for (i = 0; i < MAX_NR_GENS; i++)
+		m->lruvec.evictable.timestamps[i] = ts;
 }
 
 static void test_memcg_adj_semantics(void)
@@ -660,8 +862,9 @@ static void test_direct_reclaim_bypasses_pass1(void)
 	 * sc->priority (no double lru_gen_min_ttl_ms penalty).
 	 */
 	reset_env(5000);
+	mock_memcg_kmem_enabled = true;
 	sysui = add_memcg("sysui", false, true, -800, 8192);
-	sysui->min_ttl_active = 1;
+	set_memcg_ttl_active(sysui, true);
 	cached = add_memcg("cached", false, true, 900, 200);
 	cached->unreclaimable = true;
 
@@ -725,20 +928,19 @@ static void test_direct_reclaim_memcg_low_retry(void)
 	assert(stats.shrink_node_pass1_calls == 0);
 }
 
-static void test_pass1_global_slab_enabled_and_balances_without_ui_eviction(void)
+static void test_pass1_global_and_unprotected_memcg_slab(void)
 {
-	struct mem_cgroup *sysui;
+	struct mem_cgroup *sysui, *cached;
 	int ret_order;
 
 	/*
-	 * F-M1 #2: Global shrink_slab(..., NULL, ...) MUST run during Pass 1
-	 * so ION/KGSL/binder/zsmalloc/SReclaimable are reclaimed immediately.
-	 * If global slab alone balances WMARK_HIGH, Pass 2 exits via
+	 * F-M1 #2a: Global shrink_slab(..., NULL, ...) MUST run during Pass 1
+	 * so ION/KGSL/binder/zsmalloc/SReclaimable (when nokmem) are reclaimed
+	 * immediately. If global slab balances WMARK_HIGH, Pass 2 exits via
 	 * pgdat_balanced() with ZERO protected-memcg evictions.
 	 */
 	reset_env(20000);
 	sysui = add_memcg("sysui", false, true, -800, 16384);
-	/* No cached memcgs at all; global slab frees 6000 pages (exceeds 25600 high) */
 	mock_slab_reclaim_per_call = 6000;
 	mock_slab_free_pages_per_call = 6000;
 
@@ -753,18 +955,38 @@ static void test_pass1_global_slab_enabled_and_balances_without_ui_eviction(void
 	assert(sysui->pages_reclaimed_pass1 == 0);
 	assert(sysui->pages_reclaimed_pass2 == 0);
 	assert(test_reclaim_state.reclaimed_slab == 0);
+
+	/*
+	 * F-M1 #2b: When memcg_kmem_enabled() == true (non-nokmem ROM),
+	 * per-memcg shrink_slab(..., memcg, ...) runs for unprotected cached
+	 * memcgs in Pass 1 (reclaiming SReclaimable dentries/inodes) while
+	 * protected memcgs (SystemUI) receive ZERO per-memcg slab shrinking!
+	 */
+	reset_env(20000);
+	mock_memcg_kmem_enabled = true;
+	sysui = add_memcg("sysui", false, true, -800, 16384);
+	cached = add_memcg("cached", false, true, 900, 524288);
+	mock_memcg_slab_reclaim_per_call = 16;
+
+	ret_order = balance_pgdat(&test_pgdat, 0, ZONE_NORMAL);
+	assert(ret_order == 0);
+	assert(stats.shrink_node_pass1_calls > 0);
+	assert(stats.shrink_node_pass2_calls == 0);
+	assert(sysui->memcg_slab_pass1_calls == 0);
+	assert(sysui->memcg_slab_pass2_calls == 0);
+	assert(cached->memcg_slab_pass1_calls > 0);
 }
 
-static void test_wmark_low_bailout_at_entry(void)
+static void test_wmark_low_bailout_boundaries(void)
 {
 	struct mem_cgroup *sysui, *cached;
 
 	/*
-	 * F-M1 #3a: When free_pages < WMARK_LOW (7200), balance_pgdat() must
-	 * immediately bail out of Pass 1 with ZERO Pass-1 scans even if cached
-	 * apps have plenty of pages.
+	 * F-M1 #3a: Real __zone_watermark_ok() fails whenever free_pages <= mark.
+	 * At free_pages == WMARK_LOW (7200) AND < WMARK_LOW (7199), Pass 1 must
+	 * bail immediately with ZERO Pass-1 scans.
 	 */
-	reset_env(7199);
+	reset_env(7200);
 	sysui = add_memcg("sysui", false, true, -800, 32768);
 	cached = add_memcg("cached", false, true, 900, 32768);
 
@@ -776,6 +998,18 @@ static void test_wmark_low_bailout_at_entry(void)
 	assert(stats.cookie_shared_walks == stats.shrink_node_pass2_calls);
 	assert(sysui->pages_reclaimed_pass2 > 0);
 	assert(cached->pages_reclaimed_pass2 > 0);
+
+	/* Strict > WMARK_LOW (7201) stays in Pass 1 and keeps SystemUI 100% protected */
+	reset_env(7201);
+	sysui = add_memcg("sysui", false, true, -800, 16384);
+	cached = add_memcg("cached", false, true, 900, 524288);
+
+	balance_pgdat(&test_pgdat, 0, ZONE_NORMAL);
+	assert(stats.shrink_node_pass1_calls > 0);
+	assert(stats.shrink_node_pass2_calls == 0);
+	assert(sysui->pages_reclaimed_pass1 == 0);
+	assert(sysui->pages_reclaimed_pass2 == 0);
+	assert(cached->pages_reclaimed_pass1 > 0);
 }
 
 static void hook_drop_below_wmark_low_after_r1(pg_data_t *pgdat,
@@ -784,7 +1018,7 @@ static void hook_drop_below_wmark_low_after_r1(pg_data_t *pgdat,
 {
 	(void)sc;
 	if (call_idx == 1)
-		pgdat->node_zones[ZONE_NORMAL].free_pages = 6000; /* < WMARK_LOW (7200) */
+		pgdat->node_zones[ZONE_NORMAL].free_pages = 6000; /* <= WMARK_LOW (7200) */
 }
 
 static void test_wmark_low_bailout_mid_pass1(void)
@@ -807,23 +1041,6 @@ static void test_wmark_low_bailout_mid_pass1(void)
 	assert(stats.shrink_node_pass2_calls > 0);
 	assert(sysui->pages_reclaimed_pass1 == 0);
 	assert(sysui->pages_reclaimed_pass2 > 0);
-}
-
-static void test_wmark_low_exact_boundary_stays_pass1(void)
-{
-	struct mem_cgroup *sysui, *cached;
-
-	/* Free pages == WMARK_LOW (7200) is still at-or-above WMARK_LOW -> Pass 1 runs */
-	reset_env(7200);
-	sysui = add_memcg("sysui", false, true, -800, 16384);
-	cached = add_memcg("cached", false, true, 900, 524288);
-
-	balance_pgdat(&test_pgdat, 0, ZONE_NORMAL);
-	assert(stats.shrink_node_pass1_calls > 0);
-	assert(stats.shrink_node_pass2_calls == 0);
-	assert(sysui->pages_reclaimed_pass1 == 0);
-	assert(sysui->pages_reclaimed_pass2 == 0);
-	assert(cached->pages_reclaimed_pass1 > 0);
 }
 
 static void test_pgdat_wmark_ok_empty_zone_guard(void)
@@ -886,7 +1103,7 @@ static void test_order_1_to_3_post_shrink_bail_vs_t4_clear(void)
 	/*
 	 * F-M1 #3g: order=2 (compact_gap=8) fails to reclaim >= 8 pages in Pass-1
 	 * Round 1 -> sc.order stays 2 > 0 -> post-shrink bails after exactly 1
-	 * Pass-1 round even when protect_has_eligible would have stayed 1.
+	 * Pass-1 round even when protect_has_eligible stays 1.
 	 */
 	reset_env(15000);
 	sysui = add_memcg("sysui", false, true, -800, 32768);
@@ -899,9 +1116,10 @@ static void test_order_1_to_3_post_shrink_bail_vs_t4_clear(void)
 	assert(sysui->pages_reclaimed_pass2 > 0);
 
 	/*
-	 * F-M1 #3h: Benign T4 order=3 (skb_page_frag_refill, compact_gap=16)
-	 * reclaims >= 16 pages in Pass-1 Round 1 -> kswapd_shrink_node() clears
-	 * sc.order=0 -> stays in Pass 1 and keeps SystemUI 100% protected.
+	 * F-M1 #3h: Benign T4 order=2/3 (fork kernel stack / page_frag_alloc,
+	 * compact_gap=8..16) reclaims >= compact_gap in Pass-1 Round 1 ->
+	 * kswapd_shrink_node() clears sc.order=0 -> stays in Pass 1 and keeps
+	 * SystemUI 100% protected.
 	 */
 	reset_env(15000);
 	sysui = add_memcg("sysui", false, true, -800, 32768);
@@ -916,46 +1134,94 @@ static void test_order_1_to_3_post_shrink_bail_vs_t4_clear(void)
 	assert(cached->pages_reclaimed_pass1 > 0);
 }
 
-static void test_protect_has_eligible_fixes_empty_parent_and_slab_spin(void)
+static void test_mglru_pgrefill_does_not_abort_pass1_prematurely(void)
 {
-	struct mem_cgroup *sysui, *empty_parent;
+	struct mem_cgroup *sysui, *cached;
 
 	/*
-	 * F-M1 #4a: Empty/parent uid_* memcg with 5000 unreclaimable pages
-	 * scanned in Round 1 (prio 12) yields 0 -> protect_has_eligible == 0 ->
-	 * exits Pass 1 after 1 round!
+	 * Regression #1a (MGLRU sort_page() / PGREFILL at prio 12):
+	 * A healthy 128 MB cached app (32768 pages, nr_to_scan=32 at prio 12)
+	 * whose first 32-page cluster hits MGLRU sort_page() / PageReferenced
+	 * promotion (scanned=32, reclaimed=0) MUST keep Pass 1 alive, step
+	 * priority 12 -> 11, and drain the cold pages behind it with ZERO
+	 * SystemUI eviction!
 	 */
-	reset_env(15000);
+	reset_env(20000);
 	sysui = add_memcg("sysui", false, true, -800, 32768);
-	empty_parent = add_memcg("uid_10123", false, true, OOM_SCORE_ADJ_MAX, 5000);
-	empty_parent->unreclaimable = true;
+	cached = add_memcg("cached_128mb", false, true, 900, 524288);
+	cached->pgreffill_only_clusters = 1;
 
 	balance_pgdat(&test_pgdat, 0, ZONE_NORMAL);
-	assert(stats.shrink_node_pass1_calls == 1);
-	assert(stats.shrink_node_pass2_calls > 0);
+	assert(stats.shrink_node_pass1_calls >= 2);
+	assert(stats.shrink_node_pass2_calls == 0);
+	assert(stats.prio_history[0] == 12);
+	assert(stats.prio_history[1] == 11);
 	assert(sysui->pages_reclaimed_pass1 == 0);
-	assert(sysui->pages_reclaimed_pass2 > 0);
+	assert(sysui->pages_reclaimed_pass2 == 0);
+	assert(cached->pages_reclaimed_pass1 > 0);
 
 	/*
-	 * F-M1 #4b: Empty/parent uid_* memcg with 300 unreclaimable pages
-	 * (between 256 and 511) PLUS global shrink_slab freeing 64 pages/round
-	 * (>= SWAP_CLUSTER_MAX!). Old code pinned protect_has_eligible=1 and
-	 * spun all the way to RECLAIM_PASS1_MAX_ROUNDS=15. With the fix, at
-	 * prio 8 (round 5) reclaimed_memcg == 0 clears protect_has_eligible ->
-	 * breaks at round 5, NEVER repeating prio 8!
+	 * Regression #1b (Post-TTL sort_page() at prio 9):
+	 * Fresh cached app blocked by lru_gen_min_ttl_ms at prio 12..10, then
+	 * TTL lifts at prio 9 (DEF_PRIORITY - 3) and its first 32-page cluster
+	 * hits sort_page() (scanned=32, reclaimed=0) -> MUST step to prio 8
+	 * and reclaim cleanly with ZERO SystemUI eviction!
+	 */
+	reset_env(20000);
+	sysui = add_memcg("sysui", false, true, -800, 32768);
+	cached = add_memcg("cached_ttl_then_pgrefill", false, true, 900, 524288);
+	set_memcg_ttl_active(cached, true);
+	cached->pgreffill_only_clusters = 1;
+
+	balance_pgdat(&test_pgdat, 0, ZONE_NORMAL);
+	assert(stats.shrink_node_pass1_calls >= 5);
+	assert(stats.shrink_node_pass2_calls == 0);
+	assert(stats.prio_history[0] == 12);
+	assert(stats.prio_history[1] == 11);
+	assert(stats.prio_history[2] == 10);
+	assert(stats.prio_history[3] == 9);
+	assert(stats.prio_history[4] == 8);
+	assert(sysui->pages_reclaimed_pass1 == 0);
+	assert(sysui->pages_reclaimed_pass2 == 0);
+	assert(cached->pages_reclaimed_pass1 > 0);
+}
+
+static void test_slab_cannot_freeze_pass1_priority_or_pin_empty_memcg(void)
+{
+	struct mem_cgroup *sysui, *empty_small, *pinned_big;
+
+	/*
+	 * Regression #2 (Priority-freeze exploit):
+	 * - empty_small (300 pages, unreclaimable) keeps protect_has_eligible=1
+	 *   at prio 12..9;
+	 * - pinned_big scans >= nr_to_reclaim (26000 >= 25600) with 0 reclaimed,
+	 *   making kswapd_shrink_node() return true (raise_priority = false);
+	 * - global shrink_slab frees 64 pages/round (>= SWAP_CLUSTER_MAX).
+	 * Without !sc.protect_lru_reclaimed, priority froze at 12 for all 15
+	 * rounds! With the fix, priority MUST drop 12->11->10->9->8 and exit
+	 * at Round 5 with ZERO prio-8 repeats!
 	 */
 	reset_env(15000);
 	sysui = add_memcg("sysui", false, true, -800, 32768);
-	empty_parent = add_memcg("uid_10124", false, true, OOM_SCORE_ADJ_MAX, 300);
-	empty_parent->unreclaimable = true;
+	empty_small = add_memcg("uid_empty_300", false, true, OOM_SCORE_ADJ_MAX, 300);
+	empty_small->unreclaimable = true;
+	pinned_big = add_memcg("uid_pinned_big", false, true, OOM_SCORE_ADJ_MAX, 8192);
+	pinned_big->unreclaimable = true;
+	pinned_big->forced_scan_delta = 26000; /* >= high_wmark (25600) => raise_priority=false */
 	mock_slab_reclaim_per_call = 64;
 	mock_slab_free_pages_per_call = 64;
 
 	balance_pgdat(&test_pgdat, 0, ZONE_NORMAL);
-	assert(stats.shrink_node_pass1_calls == 5); /* prio 12,11,10,9,8 -> immediate exit */
+	assert(stats.shrink_node_pass1_calls == 5);
+	assert(stats.prio_history[0] == 12);
+	assert(stats.prio_history[1] == 11);
+	assert(stats.prio_history[2] == 10);
+	assert(stats.prio_history[3] == 9);
+	assert(stats.prio_history[4] == 8);
 	assert(stats.shrink_node_pass1_calls < RECLAIM_PASS1_MAX_ROUNDS);
-	assert(stats.global_slab_pass1_calls == 5);
 	assert(stats.shrink_node_pass2_calls > 0);
+	assert(sysui->pages_reclaimed_pass1 == 0);
+	assert(sysui->pages_reclaimed_pass2 > 0);
 
 	/*
 	 * F-M1 #4c: Empty/parent uid_* memcg with < 256 pages yields 0 ->
@@ -963,8 +1229,8 @@ static void test_protect_has_eligible_fixes_empty_parent_and_slab_spin(void)
 	 */
 	reset_env(15000);
 	sysui = add_memcg("sysui", false, true, -800, 32768);
-	empty_parent = add_memcg("uid_10125", false, true, OOM_SCORE_ADJ_MAX, 255);
-	empty_parent->unreclaimable = true;
+	empty_small = add_memcg("uid_10125", false, true, OOM_SCORE_ADJ_MAX, 255);
+	empty_small->unreclaimable = true;
 	mock_slab_reclaim_per_call = 64;
 	mock_slab_free_pages_per_call = 64;
 
@@ -973,20 +1239,20 @@ static void test_protect_has_eligible_fixes_empty_parent_and_slab_spin(void)
 	assert(stats.shrink_node_pass2_calls > 0);
 }
 
-static void test_protect_has_eligible_preserves_ttl_and_small_cached_apps(void)
+static void test_exact_ttl_tracking_and_small_cached_apps(void)
 {
 	struct mem_cgroup *sysui, *cached, *skipped;
 	int i;
 
 	/*
-	 * F-M1 #4d: Healthy cached app blocked by lru_gen_min_ttl_ms
-	 * at prio 12..10 MUST stay eligible until prio 9 (DEF_PRIORITY - 3)
-	 * where TTL lifts, then balance node with ZERO UI eviction!
+	 * F-M1 #4d: Healthy cached app actually blocked by lru_gen_ttl_protected()
+	 * at prio 12..10 sets sc.protect_ttl_skipped=1, stays eligible until
+	 * prio 9 where TTL lifts, and balances node with ZERO UI eviction!
 	 */
 	reset_env(15000);
 	sysui = add_memcg("sysui", false, true, -800, 32768);
 	cached = add_memcg("cached_fresh", false, true, 900, 524288);
-	cached->min_ttl_active = 1;
+	set_memcg_ttl_active(cached, true);
 
 	balance_pgdat(&test_pgdat, 0, ZONE_NORMAL);
 	assert(stats.shrink_node_pass1_calls >= 4);
@@ -996,22 +1262,38 @@ static void test_protect_has_eligible_preserves_ttl_and_small_cached_apps(void)
 	assert(cached->pages_reclaimed_pass1 > 0);
 
 	/*
-	 * F-M1 #4e: Unreclaimable memcg with 5000 pages whose pages are all
-	 * skipped without incrementing nr_scanned stops at prio 9 (4 rounds),
-	 * never wasting prio 8.
+	 * Regression #3a: Old/empty uid_* memcg (5000 pages, TTL expired) whose
+	 * pages are all skipped without incrementing nr_scanned exits Pass 1 in
+	 * EXACTLY 1 round (NOT 4 wasted rounds guessing TTL!).
 	 */
 	reset_env(15000);
 	sysui = add_memcg("sysui", false, true, -800, 32768);
-	skipped = add_memcg("uid_skipped", false, true, OOM_SCORE_ADJ_MAX, 5000);
+	skipped = add_memcg("uid_skipped_expired_ttl", false, true, OOM_SCORE_ADJ_MAX, 5000);
 	skipped->skip_all_unscanned = true;
 
 	balance_pgdat(&test_pgdat, 0, ZONE_NORMAL);
-	assert(stats.shrink_node_pass1_calls == 4); /* prio 12,11,10,9 -> stops at prio 9 */
+	assert(stats.shrink_node_pass1_calls == 1);
 	assert(stats.shrink_node_pass2_calls > 0);
 
 	/*
-	 * F-M1 #4f: With legacy LRU (!lru_gen_enabled()), a 5000-page skipped
-	 * memcg does not wait for MGLRU TTL and exits Pass 1 after 1 round.
+	 * Regression #3b: When lru_gen_min_ttl_ms == 0 (TTL disabled via sysfs),
+	 * even a freshly timestamped skipped memcg does NOT trigger
+	 * lru_gen_ttl_protected() and exits Pass 1 in 1 round!
+	 */
+	reset_env(15000);
+	lru_gen_min_ttl_ms = 0;
+	sysui = add_memcg("sysui", false, true, -800, 32768);
+	skipped = add_memcg("uid_skipped_ttl0", false, true, OOM_SCORE_ADJ_MAX, 5000);
+	set_memcg_ttl_active(skipped, true);
+	skipped->skip_all_unscanned = true;
+
+	balance_pgdat(&test_pgdat, 0, ZONE_NORMAL);
+	assert(stats.shrink_node_pass1_calls == 1);
+	assert(stats.shrink_node_pass2_calls > 0);
+
+	/*
+	 * F-M1 #4f: Legacy LRU (!lru_gen_enabled()) skipped 5000-page memcg
+	 * exits Pass 1 after 1 round.
 	 */
 	reset_env(15000);
 	mock_lru_gen_enabled = false;
@@ -1024,17 +1306,19 @@ static void test_protect_has_eligible_preserves_ttl_and_small_cached_apps(void)
 	assert(stats.shrink_node_pass2_calls > 0);
 
 	/*
-	 * F-M1 #4g: Five small cached apps each with 10 MB (2560 pages < 4096)
+	 * F-M1 #4g: Five small cached apps (2560 pages = 10 MB each < 4096)
 	 * yield 0 at prio 12, stay eligible, wake up at prio 11..8, and balance
-	 * the node without touching SystemUI.
+	 * the node without touching SystemUI (including fresh TTL small apps!).
 	 */
 	reset_env(24000);
 	sysui = add_memcg("sysui", false, true, -800, 32768);
-	for (i = 0; i < 5; i++)
-		add_memcg("small_cached", false, true, 900, 2560);
+	for (i = 0; i < 5; i++) {
+		struct mem_cgroup *sm = add_memcg("small_cached", false, true, 900, 2560);
+		set_memcg_ttl_active(sm, true);
+	}
 
 	balance_pgdat(&test_pgdat, 0, ZONE_NORMAL);
-	assert(stats.shrink_node_pass1_calls >= 2);
+	assert(stats.shrink_node_pass1_calls >= 4);
 	assert(stats.shrink_node_pass2_calls == 0);
 	assert(sysui->pages_reclaimed_pass1 == 0);
 	assert(sysui->pages_reclaimed_pass2 == 0);
@@ -1044,11 +1328,6 @@ static void test_pass1_resets_memcg_low_skipped_on_pass2(void)
 {
 	struct mem_cgroup *sysui, *low_cached;
 
-	/*
-	 * Pass 1 skips a memory.low cached memcg (setting sc.memcg_low_skipped=1)
-	 * and yields nothing eligible; Pass 1 -> Pass 2 transition must clear
-	 * sc.memcg_low_skipped=0 before Pass 2 begins shrinking.
-	 */
 	reset_env(15000);
 	stats.pass2_entry_memcg_low_skipped = -1;
 	sysui = add_memcg("sysui", false, true, -800, 524288);
@@ -1090,9 +1369,10 @@ static void test_pass1_round_cap_sysctl_disable_and_freeze(void)
 	sysui = add_memcg("sysui", false, true, -800, 65536);
 	cached = add_memcg("cached_trickle", false, true, 900, 200000);
 	cached->max_reclaim_per_call = 1;
+	cached->forced_scan_delta = 26000;
 
 	balance_pgdat(&test_pgdat, 0, ZONE_NORMAL);
-	assert(stats.shrink_node_pass1_calls == 5); /* prio 12,11,10,9,8 -> <32 breaks */
+	assert(stats.shrink_node_pass1_calls == 5);
 	assert(stats.shrink_node_pass2_calls > 0);
 
 	/* F-M1 #4k: sysctl_reclaim_protect_adj = 0 restores exact stock reclaim */
@@ -1128,42 +1408,38 @@ static void test_reclaim_pass1_memcg_eligible_boundaries(void)
 
 	memset(&sc, 0, sizeof(sc));
 	sc.protect_reclaim = 1;
-	mock_lru_gen_enabled = true;
 
 	/* Reclaimed > 0 always eligible regardless of lru_pages/priority */
 	sc.priority = RECLAIM_PASS1_MIN_PRIORITY;
-	assert(reclaim_pass1_memcg_eligible(&sc, 0, 1, 32));
-	assert(reclaim_pass1_memcg_eligible(&sc, 100, 1, 0));
+	assert(reclaim_pass1_memcg_eligible(&sc, 0, 1, 32, false));
+	assert(reclaim_pass1_memcg_eligible(&sc, 100, 1, 0, false));
 
 	/* At RECLAIM_PASS1_MIN_PRIORITY (8), reclaimed == 0 is NEVER eligible */
-	assert(!reclaim_pass1_memcg_eligible(&sc, 100000, 0, 0));
-	assert(!reclaim_pass1_memcg_eligible(&sc, 300, 0, 0));
-	assert(!reclaim_pass1_memcg_eligible(&sc, 300, 0, 32));
+	assert(!reclaim_pass1_memcg_eligible(&sc, 100000, 0, 0, false));
+	assert(!reclaim_pass1_memcg_eligible(&sc, 100000, 0, 32, false));
+	assert(!reclaim_pass1_memcg_eligible(&sc, 100000, 0, 0, true));
+	assert(!reclaim_pass1_memcg_eligible(&sc, 300, 0, 0, false));
 
 	/* Below 256 pages with reclaimed == 0 is NEVER eligible at any priority */
 	sc.priority = DEF_PRIORITY;
-	assert(!reclaim_pass1_memcg_eligible(&sc, 255, 0, 0));
+	assert(!reclaim_pass1_memcg_eligible(&sc, 255, 0, 0, false));
+	assert(!reclaim_pass1_memcg_eligible(&sc, 255, 0, 32, true));
 
-	/* Scanned > 0 with reclaimed == 0 is NEVER eligible at any priority */
-	assert(!reclaim_pass1_memcg_eligible(&sc, 256, 0, 1));
-	assert(!reclaim_pass1_memcg_eligible(&sc, 10000, 0, 32));
+	/* Shift threshold boundaries at prio 12 */
+	assert(reclaim_pass1_memcg_eligible(&sc, 256, 0, 0, false));
+	assert(reclaim_pass1_memcg_eligible(&sc, 4095, 0, 0, false));
+	/* >= 4096 with 0 scanned and NO TTL hit exits immediately */
+	assert(!reclaim_pass1_memcg_eligible(&sc, 4096, 0, 0, false));
+	/* >= 4096 with actual TTL hit stays eligible */
+	assert(reclaim_pass1_memcg_eligible(&sc, 4096, 0, 0, true));
+	/* >= 4096 with scanned > 0 (e.g. MGLRU sort_page() PGREFILL) stays eligible while prio > 8 */
+	assert(reclaim_pass1_memcg_eligible(&sc, 4096, 0, 32, false));
 
-	/* Shift threshold boundaries */
-	assert(reclaim_pass1_memcg_eligible(&sc, 256, 0, 0));
-	assert(reclaim_pass1_memcg_eligible(&sc, 4095, 0, 0));
-	/* At prio 12 (> DEF_PRIORITY - 3) with MGLRU enabled, >= 4096 waits for TTL */
-	assert(reclaim_pass1_memcg_eligible(&sc, 4096, 0, 0));
-
-	/* At prio 9 (== DEF_PRIORITY - 3), TTL is off: <512 stays eligible, >=512 stops */
+	/* At prio 9 (DEF_PRIORITY - 3): <512 stays, >=512 with 0 scanned/no TTL exits, scanned>0 retries prio 8 */
 	sc.priority = DEF_PRIORITY - 3;
-	assert(reclaim_pass1_memcg_eligible(&sc, 511, 0, 0));
-	assert(!reclaim_pass1_memcg_eligible(&sc, 512, 0, 0));
-
-	/* Legacy LRU (!lru_gen_enabled): >= (1UL << priority) stops even at prio 12 */
-	mock_lru_gen_enabled = false;
-	sc.priority = DEF_PRIORITY;
-	assert(reclaim_pass1_memcg_eligible(&sc, 4095, 0, 0));
-	assert(!reclaim_pass1_memcg_eligible(&sc, 4096, 0, 0));
+	assert(reclaim_pass1_memcg_eligible(&sc, 511, 0, 0, false));
+	assert(!reclaim_pass1_memcg_eligible(&sc, 512, 0, 0, false));
+	assert(reclaim_pass1_memcg_eligible(&sc, 512, 0, 32, false));
 }
 
 int main(void)
@@ -1172,19 +1448,19 @@ int main(void)
 	test_reclaim_pass1_memcg_eligible_boundaries();
 	test_direct_reclaim_bypasses_pass1();
 	test_direct_reclaim_memcg_low_retry();
-	test_pass1_global_slab_enabled_and_balances_without_ui_eviction();
-	test_wmark_low_bailout_at_entry();
+	test_pass1_global_and_unprotected_memcg_slab();
+	test_wmark_low_bailout_boundaries();
 	test_wmark_low_bailout_mid_pass1();
-	test_wmark_low_exact_boundary_stays_pass1();
 	test_pgdat_wmark_ok_empty_zone_guard();
 	test_costly_order_entry_and_mid_pass1_bailout();
 	test_mid_pass1_kswapd_order_bailout();
 	test_order_1_to_3_post_shrink_bail_vs_t4_clear();
-	test_protect_has_eligible_fixes_empty_parent_and_slab_spin();
-	test_protect_has_eligible_preserves_ttl_and_small_cached_apps();
+	test_mglru_pgrefill_does_not_abort_pass1_prematurely();
+	test_slab_cannot_freeze_pass1_priority_or_pin_empty_memcg();
+	test_exact_ttl_tracking_and_small_cached_apps();
 	test_pass1_resets_memcg_low_skipped_on_pass2();
 	test_pass1_round_cap_sysctl_disable_and_freeze();
 
-	printf("mm/vmscan M4a-Hardened F-M1 extracted-code tests: direct-reclaim bypass, Pass-1 global shrink_slab, WMARK_LOW + order bail-out, and protect_has_eligible passed\n");
+	printf("mm/vmscan M4a-Hardened F-M1 extracted-code tests: direct-reclaim bypass, Pass-1 slab, WMARK_LOW + order bail-out, MGLRU TTL/PGREFILL, and anti-freeze protect_has_eligible passed\n");
 	return 0;
 }
