@@ -1,10 +1,10 @@
 <p align="center">
-  <img src="assets/banner.jpg" alt="Flow 2.0 Aphelion — MIATOLL KERNEL" width="100%">
+  <img src="assets/banner.jpg" alt="Flow 2.5 Helios — MIATOLL KERNEL" width="100%">
 </p>
 
-# Flow 2.0 Aphelion — Custom Linux Kernel for Xiaomi `miatoll` (SM7125)
+# Flow 2.5 Helios — Custom Linux Kernel for Xiaomi `miatoll` (SM7125)
 
-Precision-tuned Linux `4.14.357` kernel (`5.15.207` UTS) for Xiaomi Snapdragon 720G (`miatoll`: `curtana`, `curtana_in_rf`, `joyeuse`, `excalibur`, `gram`), engineered for **sustained responsiveness, thermal stability, kernel security hardening, and daily battery efficiency**.
+Precision-tuned **`Image.gz`-only Zero-DTB** Linux `4.14.357` kernel (`5.15.207` UTS) for Xiaomi Snapdragon 720G (`miatoll`: `curtana`, `curtana_in_rf`, `joyeuse`, `excalibur`, `gram`), engineered for **anti-aging multitasking, instant UI/GPU responsiveness, universal haptics, thermal stability, kernel security hardening, and daily battery efficiency**.
 
 [![Releases](https://img.shields.io/github/v/release/bagaasadit/Flow-Kernel?label=Latest%20Release&style=flat-square)](https://github.com/bagaasadit/Flow-Kernel/releases)
 [![Build Status](https://img.shields.io/github/actions/workflow/status/bagaasadit/Flow-Kernel/build-kernel.yml?branch=main&label=CI%20Build&style=flat-square)](https://github.com/bagaasadit/Flow-Kernel/actions/workflows/build-kernel.yml)
@@ -18,35 +18,32 @@ Precision-tuned Linux `4.14.357` kernel (`5.15.207` UTS) for Xiaomi Snapdragon 7
 | **Platform** | Qualcomm SM7125 (`atoll` / Snapdragon 720G) |
 | **Devices** | `curtana`, `curtana_in_rf`, `joyeuse`, `excalibur`, `gram` (`miatoll`) |
 | **Android Versions** | Android 11 – Android 17 (AOSP Linux 4.14 OSS Vendor; not for MIUI/HyperOS) |
-| **Kernel Base** | Linux `4.14.357` (`5.15.207-Flow-2.0-Aphelion` UTS) |
-| **Root & Flavors** | **`BakaSU`** (`KernelSU` + `SUSFS` + `NoMount`) or **`Vanilla`** (Non-KSU / Magisk OK) |
+| **Kernel Base** | Linux `4.14.357` (`5.15.207-Flow-2.5-Helios` UTS · Zero-DTB `Image.gz`-only) |
+| **Root & Flavors** | **`BakaSU`** (`v4.2.0-rc3` + `SUSFS` + `NoMount`) or **`Vanilla`** (Non-KSU / Magisk OK) |
 
-* **BakaSU Manager APK:** [`BakaSU_v4.2.0-rc3_35252-arm64-v8a-release.apk`](https://github.com/bagaasadit/Flow-Kernel/releases/download/v2.0/BakaSU_v4.2.0-rc3_35252-arm64-v8a-release.apk)
+* **BakaSU Manager APK:** [`BakaSU_v4.2.0-rc3_35252-arm64-v8a-release.apk`](https://github.com/bagaasadit/Flow-Kernel/releases/download/v2.5/BakaSU_v4.2.0-rc3_35252-arm64-v8a-release.apk)
 * **Companion Module (Optional):** [Flow Engine (`v2.5.8`)](https://github.com/bagaasadit/Flow-Engine) — [`Flow-Engine-v2.5.8.zip`](https://github.com/bagaasadit/Flow-Engine/releases/download/v2.5.8/Flow-Engine-v2.5.8.zip)
 
 ---
 
-## Architecture & Engineering Highlights (`Flow 2.0 Aphelion`)
+## Architecture & Engineering Highlights (`Flow 2.5 Helios`)
 
-1. **ARMv8.2 LSE Atomics & Hardened Runtime Integrity**
-   * `CONFIG_ARM64_LSE_ATOMICS=y` with ThinLTO-safe `DISABLE_LTO` on `atomic_ll_sc.o` and guard-paged `CONFIG_VMAP_STACK=y` eliminating contiguous `order-2` unmovable kernel stack fragmentation on thread forks.
-   * Retains full upstream security and audit hardening (`AUDITSYSCALL=y`, `HARDEN_BRANCH_PREDICTOR=y`, `SLAB_FREELIST_HARDENED=y`, `SLAB_FREELIST_RANDOM=y`, `HARDENED_USERCOPY=y`, `BUG_ON_DATA_CORRUPTION=y`, `DEBUG_KERNEL=y`) alongside `AUDIT=y`, `FTRACE=y`, and `BPF_EVENTS=y`.
-2. **A/B-Validated EAS PELT Scheduler Defaults & Uclamp Fix**
-   * Defaults to `sched_bore = 0` (`BORE 5.1.0` with `PF_KSWAPD` exemption stays compiled in with `unlikely(sched_bore)` branch hints and runtime toggle via `/proc/sys/kernel/sched_bore`), `sched_autogroup_enabled = 0`, EAS PELT (8 ms halflife) up/down-migration thresholds of **`55% / 45%`** (`sched_util_clamp_min_rt_default = 384`), and Silver (`policy0`) `schedutil/down_rate_limit_us = 8000` µs (`Gold = 30000` µs).
-   * Fixed `alloc_uclamp_sched_group()` so newly created child cgroups initialize effective `UCLAMP_MIN` from `min(uclamp_req, parent)` instead of inheriting `1024`.
-3. **Harmony Memory & Multitasking Architecture**
-   * Pure-kernel `5 GiB` LZ4 `zram0` floor on `>= 5 GiB` RAM devices (`4 GiB` devices left untouched) with bounded `zs_shrinker_scan()` (`__zs_compact_pool`), `CONFIG_ZRAM_WRITEBACK=y`, and `CONFIG_CRYPTO_ZSTD=y`.
-   * Unlocked MGLRU (`vm_swappiness = 100`, tunable `0..200`, `lru_gen/min_ttl_ms = 2000`) and calibrated `kswapd` hysteresis (`watermark_scale_factor = 200`, `~112 MiB` band with lean `WMARK_LOW`).
-   * `pageblock_order` (`order-3` / `32 KiB`) budgeted proactive compaction (`COMPACT_PROACTIVE_BASE_MS = 2000ms`, scan budgets `4096 / 16384`, `proactiveness = 25`) with cursor persistence across budgeted passes, `WMARK_HIGH` yield gating, preserved backoff, and `vfs_cache_pressure = 60`.
-4. **Adreno 618 GPU Power Collapse & On-Demand `DDR 2133 MHz`**
-   * Fixes the `msm-adreno-tz` `MIN_BUSY` idle-latch bug (`>=50 ms` `<2%` load steps cleanly back down to `267 MHz`) and preserves stock Qualcomm GMU `qcom,no-nap;` (`force_no_nap = 1`, hardware IFPC inter-frame collapse) for immediate `kgsl_pwrscale_update()`.
-   * Sets `750 MHz` default bus vote to `11` (`DDR 1804 MHz`) while keeping `bus-max = 12` (`DDR 2133 MHz`, `8137 MiB/s`) unlocked on demand for heavy gaming loads.
-   * Persistent read-only RPMh voltage-level telemetry exposed at `/sys/class/kgsl/kgsl-3d0/flowx_arc`.
-5. **Deep Sleep `s2idle` Guards (`smp2p_sleepstate` & `smb1398`)**
-   * Restores `AWAKE_BIT` AP-sleep notification to ADSP/SEE in `pm_suspend()` (suppressing non-wakeup ADSP sensor streams during `s2idle` while preserving wakeup sensors like `pickup` and proximity).
-   * Guards `smb1398_resume()` and `charge_pump_master` uevent emissions when USB/switcher is inactive, preventing spurious wake storms after unplugging fast chargers.
-6. **Thermal Deadband Calibration & UI Smoothness Under Load (`quiet-therm-step`)**
-   * Eliminates the `45–47°C` hysteresis trap in `atoll-thermal.dtsi` (`1000` mC hysteresis on `skin_gold_trip0/1` and `skin_gpu_trip0`) and raises `skin_silver_trip` to `48°C / 1°C` so UI rendering stays responsive while keeping emergency `50°C`/`54°C` and charging safeguards intact.
+1. **Zero-DTB Universal Architecture (`Image.gz`-only)**
+   * Preserves every ROM's stock `dtb` and `dtbo` untouched across AOSP 11–17 builds via pure-C runtime overrides — auto-detecting `freq-energy-model`, `extcon`/`dwc3` probe-defer safety, and an idle-silent **`+1.5°C` `quiet-therm-step` skin & charging thermal fallback** (compatible with both `33W PPS` and `18W QC` chargers).
+2. **`M4a-Hardened` Anti-Aging Memory & `5 GiB` zRAM**
+   * Two-pass `oom_score_adj`-aware reclaim (`mm/vmscan.c`, `mm/memcontrol.h`) keeps foreground/UI cgroups (`SystemUI`, `Launcher3`, IME) resident while draining empty/stale `uid_*` cgroups — hardened with direct-reclaim Pass-1 bypass, Pass-1 slab priority freeze, `WMARK_LOW` bail-out, `PGREFILL` abort, `protect_has_eligible`, exact TTL tracking, and `DEFAULT_WATERMARK_SCALE_FACTOR = 125`.
+   * Pure-kernel `5 GiB` LZ4 `zram0` floor on `>= 5 GiB` RAM devices (`4 GiB` devices untouched) with bounded `zs_shrinker_scan()` (`__zs_compact_pool`), `CONFIG_ZRAM_WRITEBACK=y`, `CONFIG_CRYPTO_ZSTD=y`, unlocked MGLRU (`vm_swappiness = 100`, `lru_gen/min_ttl_ms = 2000`), `vfs_cache_pressure = 60`, and `pageblock_order` (`order-3`) budgeted proactive compaction with cursor persistence and `WMARK_HIGH` yield gating.
+3. **Adreno 618 `G4a-Hardened` GPU & On-Demand `DDR 2133 MHz`**
+   * Adds `G4a-Hardened` `267 → 355 MHz` valley-escape assist in `msm-adreno-tz` eliminating idle-to-burst ramp lag (`T7` GPU ramp `503 ms → ~102 ms`) while retaining the `MIN_BUSY` idle-latch fix (`98.1%` idle residency `<= 270 MHz`) and stock Qualcomm GMU `qcom,no-nap;` (hardware IFPC).
+   * Sets `750 MHz` default bus vote to `11` (`DDR 1804 MHz`) with `bus-max = 12` (`DDR 2133 MHz`, `8137 MiB/s`) unlocked on demand for heavy gaming; exposes read-only RPMh voltage tables at `/sys/class/kgsl/kgsl-3d0/flowx_arc`.
+4. **Universal Haptics (`AW8624` & `DRV2624`)**
+   * `AW8624`: fast-path I2C register cache, `500 ms` warm-standby, `+7%` calibrated gain tiers, `SYSCTRL`/`SYSINTM` warm-idle UVLO IRQ elimination, and restored `40 ms` `CLICK` tail.
+   * `DRV2624`: timing, race, diagnostic/reload, RTP replay/concurrency fixes, and shared `drv2624_scale_gain` helper.
+5. **Charging, Deep Sleep `s2idle` & Hardened Runtime Integrity**
+   * `SMB5` `BATT_CHG_DISABLE_VOTER` coexistence fix and `33W PPS` `CP_DISABLE` C2 deep-idle gap fix, paired with `smp2p_sleepstate` `AWAKE_BIT` notification and `smb1398` wakeup-storm guards during `s2idle`.
+   * `CONFIG_ARM64_LSE_ATOMICS=y` (ThinLTO-safe), guard-paged `CONFIG_VMAP_STACK=y`, and full upstream security/audit hardening (`AUDITSYSCALL=y`, `HARDEN_BRANCH_PREDICTOR=y`, `SLAB_FREELIST_HARDENED=y`, `SLAB_FREELIST_RANDOM=y`, `HARDENED_USERCOPY=y`, `BUG_ON_DATA_CORRUPTION=y`, `DEBUG_KERNEL=y`, `FTRACE=y`, `BPF_EVENTS=y`).
+6. **A/B-Validated EAS PELT Scheduler Defaults & Uclamp Fix**
+   * Defaults to `sched_bore = 0` (`BORE 5.1.0` with `PF_KSWAPD` exemption stays compiled in with `unlikely(sched_bore)` hints and runtime sysctl toggle), `sched_autogroup_enabled = 0`, EAS PELT (8 ms halflife) migration margins **`55% / 45%`** (`sched_util_clamp_min_rt_default = 384`), Silver `down_rate_limit_us = 8000` µs (`Gold = 30000` µs), and fixed child cgroup `alloc_uclamp_sched_group()`.
 
 ---
 
@@ -62,7 +59,7 @@ Precision-tuned Linux `4.14.357` kernel (`5.15.207` UTS) for Xiaomi Snapdragon 7
 
 ## Official Companion Module — Flow Engine
 
-**[Flow Engine](https://github.com/bagaasadit/Flow-Engine)** (`Magisk` / `KernelSU` / `BakaSU` / `APatch`) is officially synced with **Flow 2.0 Aphelion**: when installed on Flow Kernel, it automatically leaves the kernel's validated scheduler, zRAM, MGLRU, GPU, and thermal defaults untouched (`flow_default` profile) while adding:
+**[Flow Engine](https://github.com/bagaasadit/Flow-Engine)** (`Magisk` / `KernelSU` / `BakaSU` / `APatch`) is officially synced with **Flow 2.5 Helios**: when installed on Flow Kernel, it automatically leaves the kernel's validated scheduler, zRAM, MGLRU, GPU, and thermal defaults untouched (`flow_default` profile) while adding:
 
 * **Zero-Root Companion App & 6 Quick Settings Tiles** (loopback IPC only; zero storage permissions; Root Manager WebUI also supported).
 * **Power & 1 Hz Live Telemetry:** Automatic Charging / Discharging chart switch on USB plug/unplug, Adaptive Hardware Bypass Charging, Charge Limit, Thermal Cooldown, Battery Saver, and Scheduled Auto-Sleep.
@@ -76,7 +73,7 @@ Download: [`Flow-Engine-v2.5.8.zip`](https://github.com/bagaasadit/Flow-Engine/r
 
 ## Forensic Data-Driven Engineering & Testing
 
-**Flow 2.0 Aphelion** is built strictly from **forensic telemetry data** — never from guesswork, subjective impressions, or placebo tweaks. Every subsystem change is isolated and validated through controlled same-boot A/B and balanced ABBA testing paired with continuous hardware-level profiling (`FlowMonitor` / `FlowBench`):
+**Flow 2.5 Helios** is built strictly from **forensic telemetry data** — never from guesswork, subjective impressions, or placebo tweaks. Every subsystem change is isolated and validated through controlled same-boot A/B and balanced ABBA testing paired with continuous hardware-level profiling (`FlowMonitor` / `FlowBench`):
 
 * **UI, Scheduler & Frequency Forensics:** Per-app frame-pacing and jank latency (`>34 ms` / `>50 ms`), `SurfaceFlinger` / `SystemUI` / Launcher smoothness, and per-cluster `cpufreq` residency.
 * **Memory, Storage & Multitasking Forensics:** `/proc/vmstat` reclaim/compaction counters, `zRAM` pressure, `lmkd` kill reasons, hot-resume app retention, and UFS `PSI_IO` latency.
@@ -89,8 +86,9 @@ Any tweak that fails to show a measurable benefit in raw forensic data — or in
 ## Installation & Module Compatibility
 
 1. Reboot to Recovery (OrangeFox / TWRP).
-2. *(Recommended)* Create manual backups of `boot` and `dtbo` — AnyKernel3 also attempts an automatic pre-flash backup of `boot` to `/sdcard/backup_boot_pre_flow.img` when `/data` is mounted (ROM `dtbo` is preserved untouched).
-3. Flash `Flow-2.0-Aphelion-miatoll-BakaSU.zip` (or `-Vanilla.zip` for Magisk / unrooted ROMs; ROM `dtbo` is preserved untouched) and reboot.
+2. *(Recommended)* Create manual backups of `boot` and `dtbo` — AnyKernel3 also creates an automatic pre-Flow backup of `boot` to `/sdcard/backup_boot_pre_flow.img` when `/data` is mounted (replacing 0-byte preexisting files and skipping overwrites on Flow-to-Flow upgrades).
+3. Flash `Flow-2.5-Helios-miatoll-BakaSU.zip` (or `-Vanilla.zip` for Magisk / unrooted ROMs; Zero-DTB **`Image.gz`-only**, preserving ROM `dtb` & `dtbo` untouched) and reboot.
+   * *Upgrading from pre-Zero-DTB `Flow 2.0` / `2.1`?* Restore your ROM's stock `boot.img` first so your boot image holds the ROM's original DTB, then flash `Flow 2.5 Helios`.
 
 > **Module Compatibility Notice:**
 > **[Flow Engine](https://github.com/bagaasadit/Flow-Engine) is the only officially synced companion module** for Flow Kernel. **Do NOT stack third-party kernel or system tuning modules** (scheduler, CPU/GPU, memory, or sleep tweak scripts and all-in-one tweak packs) on top of Flow Kernel. Overriding validated scheduler, memory, or thermal parameters frequently causes lockscreen freezes, excessive heat, or battery drain.
@@ -100,7 +98,7 @@ Any tweak that fails to show a measurable benefit in raw forensic data — or in
 ## Disclaimer (DWYOR — Do With Your Own Risk)
 
 > **DWYOR — Do With Your Own Risk.**  
-> Custom kernels modify low-level hardware scheduling, thermal, power, and memory behavior. Although **Flow 2.0 Aphelion** is validated through extensive forensic telemetry and multi-cycle testing on `Redmi Note 9 Pro (joyeuse, 6 GB / 64 GB)` running `Project Infinity-X 4.1 Vanilla (Android 17)`, device silicon variance and ROM differences always exist. Always verify compatibility with your ROM/setup and keep verified Recovery backups of your `boot`, `dtbo`, and important data before flashing. The maintainer assumes no liability for bootloops, data loss, hardware damage, or Play Integrity / banking changes.
+> Custom kernels modify low-level hardware scheduling, thermal, power, and memory behavior. Although **Flow 2.5 Helios** is validated through extensive forensic telemetry and controlled benchmarking on `Redmi Note 9 Pro (joyeuse, 6 GB / 64 GB)` running `Project Infinity-X 4.3 OFFICIAL (Android 17)`, device silicon variance and ROM differences always exist. Always verify compatibility with your ROM/setup and keep verified Recovery backups of your `boot`, `dtbo`, and important data before flashing. The maintainer assumes no liability for bootloops, data loss, hardware damage, or Play Integrity / banking changes.
 
 ---
 

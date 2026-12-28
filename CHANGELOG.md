@@ -4,6 +4,40 @@ All notable releases of **Flow Kernel** (`miatoll` / SM7125) are documented in t
 
 ---
 
+## [v2.5] - 2026-12-28 — Flow 2.5 Helios
+
+### Summary & Forensic Validation
+- **Unified Zero-DTB Flagship Release (`5.15.207-Flow-2.5-Helios`):** Moves `Flow-Kernel` to an **`Image.gz`-only Zero-DTB universal architecture** preserving each ROM's stock `dtb` & `dtbo` untouched across AOSP 11–17 vendor trees.
+- **Verified on `Redmi Note 9 Pro (joyeuse, 6 GB)` — `Project Infinity-X v4.3 OFFICIAL (Android 17)`:**
+  - **Pure Kernel Day-0 (`FlowBench #205` / `#206`):** **`9.29 / 10`** (`T0 10.00`, `T1 6/6 HOT`, `T2-Lite 9.94`, `T3 10.00 / 157.2 GIPS / 40.4°C`, `T4 18/18 HOT 0 LMKD`, `T6 9.55 / 515.2 mW`, `T7 10.00`).
+  - **~17.6h Uptime Final Gate (`#207` + Clean `#208`):** **`6/6 PASS`** (`T0 10.00`, `T1 5/6 HOT Δalloc=84`, `T3 142.9 GIPS / 40.8°C` 100% green / `QS 1.60%`, `T4 18/18 HOT 0 LMKD`, **`T6 9.76 / 483.6 mW`**, `T7 10.00`, `0` `dmesg` errors).
+  - **16h Live Daily Telemetry (`FM-E7`):** `allocstall/sot_h` **`21.25`** (`-86.7%` vs pre-fix `rc9` `159.3`), **`0` LMKD kills across `14.8h`** continuous daily use + MLBB, Deep Sleep **`95.5–97.7%`**, fast charging **`25.7–26.0 W`** (`80%` hold `0.0 W`).
+  - **Fanless Gaming (`MLBB`, `CUSTOM Extreme/Standard/High/Ultra/HD`, `WIFI_SIM`):** **`59.45 FPS`** (`0` freeze `>100ms`, pure kernel) / **`59.81 FPS`** (`0` drop `>50ms`, `AB 1% 55.53 FPS` w/ Game Booster).
+
+### Zero-DTB Universal Architecture (`Image.gz`-only)
+- **Runtime Hardware Auto-Detect & C-Overrides:** Preserves ROM `dtb` and `dtbo` untouched while applying pure-C defaults — automatic `freq-energy-model` detection, `extcon`/`dwc3` probe-defer safety, and idle-silent **`+1.5°C` `quiet-therm-step` skin & charging thermal fallback** supporting both `33W PPS` and `18W QC` chargers.
+
+### Memory Management & Anti-Aging (`M4a-Hardened` + `WSF=125`)
+- **Two-Pass `oom_score_adj`-Aware Reclaim (`mm/vmscan.c`, `mm/memcontrol.h`):** Protects foreground and persistent UI cgroups (`SystemUI`, `Launcher3`, IME) while draining empty/stale `uid_*` cgroups cleanly.
+- **Pass-1 Hardening (`F-M1` Fix):** Bypass Pass 1 on direct reclaim, freeze slab priority during Pass 1, add `WMARK_LOW` emergency bail-out, abort on `PGREFILL` thrash, add `protect_has_eligible`, exact TTL tracking, dead-code removal, and **`DEFAULT_WATERMARK_SCALE_FACTOR = 125`**.
+
+### GPU (`Adreno 618` — `G4a-Hardened`)
+- **Valley-Escape Ramp Assist (`governor_msm_adreno_tz.c`):** Added `G4a-Hardened` `267 → 355 MHz` assist eliminating idle-to-burst ramp lag (`T7` GPU ramp **`503 ms → ~102 ms`**, `0` idle latch, `98.1%` idle residency `<= 270 MHz`).
+
+### Universal Haptics (`AW8624` & `DRV2624`)
+- **`AW8624`:** Fast-path I2C cache, `500 ms` warm-standby, `+7%` gain tiers, `SYSCTRL`/`SYSINTM` caching eliminating warm-idle UVLO IRQ storms, and restored `40 ms` `CLICK` tail.
+- **`DRV2624`:** Universal timing, race, diagnostic/reload, RTP replay/concurrency fixes, and shared `drv2624_scale_gain` helper with `DEBUG` guard.
+
+### Charging & Deep Sleep (`SMB5` / `33W PPS`)
+- **Votable Coexistence & C2 Gap Fix (`smb5-lib.c`):** Fixed `BATT_CHG_DISABLE_VOTER` coexistence for hardware charge limit/bypass and resolved the `33W PPS` `CP_DISABLE` C2 deep-idle gap.
+
+### Root, Packaging & CI (`BakaSU v4.2.0-rc3` + `AnyKernel3`)
+- **Pinned `BakaSU v4.2.0-rc3` (UAPI 6):** Ships with official spoofed manager APK, hardened `sus_path_uid_filter` concurrency, and built-in `NoMount` VFS (`Vanilla` excludes KSU/SUSFS/NoMount).
+- **Hardened `AnyKernel3`:** Replaces 0-byte preexisting backups, skips overwriting pre-Flow backup on Flow-to-Flow upgrades, warns when upgrading from pre-Zero-DTB Flow 2.0/2.1, checks `magiskboot` `rc != 0`, and calls `sync` after `flash_boot`.
+- **CI Release Safety (`.github/workflows/build-kernel.yml`):** Guarded `release` job to `(github.event.inputs.flavor || 'all') == 'all'`.
+
+---
+
 ## [v2.0] - 2026-12-14 — Flow 2.0 Aphelion
 
 ### Summary & Multi-Cycle Validation (Pure Kernel)

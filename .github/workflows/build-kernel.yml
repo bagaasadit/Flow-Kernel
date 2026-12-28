@@ -945,7 +945,7 @@ jobs:
   release:
     name: Publish Flow Kernel Release
     needs: [build]
-    if: success() && github.ref == 'refs/heads/main'
+    if: success() && github.ref == 'refs/heads/main' && (github.event.inputs.flavor || 'all') == 'all'
     runs-on: ubuntu-24.04
 
     steps:

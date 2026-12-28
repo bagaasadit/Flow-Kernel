@@ -4,7 +4,7 @@
 ### AnyKernel setup
 # global properties
 properties() { '
-kernel.string=Flow 2.0 Aphelion by bagaasadit
+kernel.string=Flow 2.5 Helios by bagaasadit
 do.devicecheck=1
 do.modules=0
 do.systemless=1
@@ -34,7 +34,7 @@ FLOW_FLAVOR=BakaSU
 
 ui_print " ";
 ui_print "  Project    : Flow Kernel";
-ui_print "  Version    : 2.0 Aphelion";
+ui_print "  Version    : 2.5 Helios";
 ui_print "  Device     : miatoll (AOSP 4.14 OSS)";
 ui_print "  Kernel     : Linux 4.14.357 (5.15.207)";
 ui_print "  Root       : BakaSU + SUSFS";
