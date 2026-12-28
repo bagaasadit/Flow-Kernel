@@ -22,7 +22,7 @@ Precision-tuned **`Image.gz`-only Zero-DTB** Linux `4.14.357` kernel (`5.15.207`
 | **Root & Flavors** | **`BakaSU`** (`v4.2.0-rc3` + `SUSFS` + `NoMount`) or **`Vanilla`** (Non-KSU / Magisk OK) |
 
 * **BakaSU Manager APK:** [`BakaSU_v4.2.0-rc3_35252-arm64-v8a-release.apk`](https://github.com/bagaasadit/Flow-Kernel/releases/download/v2.5/BakaSU_v4.2.0-rc3_35252-arm64-v8a-release.apk)
-* **Companion Module (Optional):** [Flow Engine (`v2.5.8`)](https://github.com/bagaasadit/Flow-Engine) — [`Flow-Engine-v2.5.8.zip`](https://github.com/bagaasadit/Flow-Engine/releases/download/v2.5.8/Flow-Engine-v2.5.8.zip)
+* **Companion Module (Optional):** [Flow Engine (`v2.5.9`)](https://github.com/bagaasadit/Flow-Engine) — [`Flow-Engine-v2.5.9.zip`](https://github.com/bagaasadit/Flow-Engine/releases/download/v2.5.9/Flow-Engine-v2.5.9.zip)
 
 ---
 
@@ -64,10 +64,10 @@ Precision-tuned **`Image.gz`-only Zero-DTB** Linux `4.14.357` kernel (`5.15.207`
 * **Zero-Root Companion App & 6 Quick Settings Tiles** (loopback IPC only; zero storage permissions; Root Manager WebUI also supported).
 * **Power & 1 Hz Live Telemetry:** Automatic Charging / Discharging chart switch on USB plug/unplug, Adaptive Hardware Bypass Charging, Charge Limit, Thermal Cooldown, Battery Saver, and Scheduled Auto-Sleep.
 * **Storage Explorer & Smart Cleaner:** Multi-volume browsing (Internal + SD Card), Recycle Bin toggle, proportional size analyzer, per-app storage management, and 5-engine Smart Cleaner.
-* **System Guard (`OFF` by default):** 1-Tap System Adblock (`hosts`), Per-App Firewall (`iptables`, zero VPN slot), and App Control (boot auto-start blocker, `AppOps`, safe Debloater).
-* **Device Tuning & OTA Updates:** Optional KCAL color presets, AOSP Scroll/Touch RRO overlays, Game Booster, Hibernator, and built-in root-manager OTA updates.
+* **System Guard (`OFF` by default):** Dual-Mode System Adblock (Private DNS default + zero-mount Local Hosts via SUSFS), Per-App Firewall (`iptables`, zero VPN slot), and App Control (boot auto-start blocker, `AppOps`, safe Debloater).
+* **Device Tuning & OTA Updates:** Optional KCAL color presets, runtime FabricatedOverlay Scroll/Touch tuning, Game Booster, Hibernator, and built-in root-manager OTA updates.
 
-Download: [`Flow-Engine-v2.5.8.zip`](https://github.com/bagaasadit/Flow-Engine/releases/download/v2.5.8/Flow-Engine-v2.5.8.zip)
+Download: [`Flow-Engine-v2.5.9.zip`](https://github.com/bagaasadit/Flow-Engine/releases/download/v2.5.9/Flow-Engine-v2.5.9.zip)
 
 ---
 
