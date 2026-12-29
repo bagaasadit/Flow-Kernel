@@ -751,13 +751,14 @@ config QCOM_QDSS_BRIDGE
 
 config QTI_RPM_STATS_LOG
 	bool "Qualcomm Technologies RPM Stats Driver"
-	depends on DEBUG_FS
+	depends on PM && SYSFS
 	default n
 	help
 	  This option enables a driver which reads RPM messages from a shared
 	  memory location. These messages provide statistical information about
-	  the low power modes that RPM enters. The drivers outputs the message
-	  via a debugfs node.
+	  the low power modes that RPM enters. On RPMh targets, rpm_stats and
+	  rpmh_master_stat expose statistics via sysfs nodes under /sys/power/
+	  with no debugfs dependency.
 
 config MSM_CDSP_LOADER
 	tristate "CDSP loader support"

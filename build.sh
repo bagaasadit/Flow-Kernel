@@ -60,6 +60,13 @@ POLLY_FLAGS="-mllvm -polly \
  -mllvm -polly-postopts=1 -mllvm -polly-scheduling=dynamic \
  -mllvm -polly-scheduling-chunksize=1 -mllvm -polly-run-dce"
 
+polly_enabled_in_config()
+{
+    local last
+    last=$({ grep -hE '^(CONFIG_LLVM_POLLY=[yn]|# CONFIG_LLVM_POLLY is not set)$' "$@" 2>/dev/null || true; } | tail -n 1)
+    [ "$last" = "CONFIG_LLVM_POLLY=y" ]
+}
+
 polly_probe()
 {
     probe_dir=$(mktemp -d 2>/dev/null) || probe_dir=/tmp
@@ -74,7 +81,7 @@ polly_probe()
     echo "ERROR: $1 does not accept the Polly flags that CONFIG_LLVM_POLLY=y requires:" >&2
     sed -n '1,15p' "${probe_dir}/polly-probe.log" >&2
     echo "Fix: use a Polly-enabled Neutron build, or set" >&2
-    echo "  CONFIG_LLVM_POLLY=n  in arch/arm64/configs/vendor/xiaomi/miatoll_defconfig" >&2
+    echo "  # CONFIG_LLVM_POLLY is not set  in arch/arm64/configs/vendor/xiaomi/miatoll_defconfig" >&2
     rm -rf "$probe_dir"
     return 1
 }
@@ -134,9 +141,17 @@ else
 fi
 "${TOOLCHAIN_BIN}/clang" --version | head -2
 
-# Fail here rather than 20 minutes into the build, on whichever toolchain the
-# selection above actually picked.
-polly_probe "${TOOLCHAIN_BIN}/clang" || exit 1
+# Fail here rather than 20 minutes into the build when CONFIG_LLVM_POLLY=y,
+# on whichever toolchain the selection above actually picked.
+POLLY_CFG_FILES=("arch/arm64/configs/vendor/xiaomi/miatoll_defconfig")
+if [ "$FLOW_FLAVOR" = "Vanilla" ]; then
+    POLLY_CFG_FILES+=("arch/arm64/configs/vendor/xiaomi/flow_vanilla.config")
+fi
+if polly_enabled_in_config "${POLLY_CFG_FILES[@]}"; then
+    polly_probe "${TOOLCHAIN_BIN}/clang" || exit 1
+else
+    echo "CONFIG_LLVM_POLLY is disabled in defconfig; skipping Polly probe"
+fi
 
 # ccache compiler cache (no-op when ccache is not installed)
 CCACHE_BIN=""

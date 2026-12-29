@@ -166,9 +166,18 @@ jobs:
       - name: Verify Polly support (fail fast)
         run: |
           set -euo pipefail
-          # CONFIG_LLVM_POLLY=y, so kbuild passes exactly these flags; an LLVM
-          # without Polly (or with renamed pass options) fails here in seconds
-          # instead of 20+ minutes into the build.
+          # Only probe Polly flags when CONFIG_LLVM_POLLY=y is enabled in the
+          # active defconfig (plus flavor fragment). When disabled, skip cleanly.
+          POLLY_CFG_FILES=("arch/arm64/configs/vendor/xiaomi/miatoll_defconfig")
+          if [ "${FLOW_FLAVOR:-BakaSU}" = "Vanilla" ]; then
+            POLLY_CFG_FILES+=("arch/arm64/configs/vendor/xiaomi/flow_vanilla.config")
+          fi
+          POLLY_SETTING=$({ grep -hE '^(CONFIG_LLVM_POLLY=[yn]|# CONFIG_LLVM_POLLY is not set)$' "${POLLY_CFG_FILES[@]}" 2>/dev/null || true; } | tail -n 1)
+          if [ "$POLLY_SETTING" != "CONFIG_LLVM_POLLY=y" ]; then
+            echo "CONFIG_LLVM_POLLY is disabled in defconfig (${POLLY_SETTING:-unset}); skipping Polly toolchain probe"
+            exit 0
+          fi
+
           POLLY_FLAGS="
             -mllvm -polly
             -mllvm -polly-ast-use-context
@@ -181,21 +190,22 @@ jobs:
             -mllvm -polly-scheduling=dynamic
             -mllvm -polly-scheduling-chunksize=1
             -mllvm -polly-run-dce"
-          printf 'int probe(int a, int b) { return a * b + 1; }\n' > /tmp/polly-probe.c
+          POLLY_TMP="${RUNNER_TEMP:-${TMPDIR:-/tmp}}"
+          printf 'int probe(int a, int b) { return a * b + 1; }\n' > "$POLLY_TMP/polly-probe.c"
           # shellcheck disable=SC2086
           if ! "$NEUTRON_DIR/bin/clang" -target aarch64-linux-gnu -O2 $POLLY_FLAGS \
-                 -c /tmp/polly-probe.c -o /tmp/polly-probe.o 2>/tmp/polly-probe.err; then
+                 -c "$POLLY_TMP/polly-probe.c" -o "$POLLY_TMP/polly-probe.o" 2>"$POLLY_TMP/polly-probe.err"; then
             echo "::error::This Neutron build does not accept the Polly flags required by CONFIG_LLVM_POLLY"
-            sed -n '1,40p' /tmp/polly-probe.err
+            sed -n '1,40p' "$POLLY_TMP/polly-probe.err"
             {
               echo "## Polly probe failed"
               echo
               echo '```'
-              sed -n '1,40p' /tmp/polly-probe.err
+              sed -n '1,40p' "$POLLY_TMP/polly-probe.err"
               echo '```'
               echo
               echo "Fix: bump \`neutron_tag\` (workflow_dispatch input) or set"
-              echo "\`CONFIG_LLVM_POLLY\` off in \`vendor/xiaomi/miatoll_defconfig\`."
+              echo "\`# CONFIG_LLVM_POLLY is not set\` in \`vendor/xiaomi/miatoll_defconfig\`."
             } >> "$GITHUB_STEP_SUMMARY"
             exit 1
           fi
@@ -387,6 +397,7 @@ jobs:
           # Flow Kernel: verify hardware LSE atomics, BORE, VMAP_STACK, SMP2P sleepstate, and hardening/audit symbols
           for sym in CONFIG_ARM64_LSE_ATOMICS CONFIG_SCHED_BORE CONFIG_VMAP_STACK \
                      CONFIG_QCOM_SMP2P_SLEEPSTATE \
+                     CONFIG_QTI_RPM_STATS_LOG CONFIG_QTI_RPMH_API \
                      CONFIG_AUDIT CONFIG_AUDITSYSCALL \
                      CONFIG_FTRACE CONFIG_BPF_EVENTS \
                      CONFIG_SLAB_FREELIST_HARDENED CONFIG_SLAB_FREELIST_RANDOM \
@@ -399,6 +410,49 @@ jobs:
               fail=1
             fi
           done
+
+          # Flow 3.0-lab: verify RPM/RPMh stats compile cleanly without DEBUG_FS
+          if grep -qx "CONFIG_DEBUG_FS=y" out/.config; then
+            echo "::error::CONFIG_DEBUG_FS must stay off (QTI_RPM_STATS_LOG uses sysfs only)"
+            fail=1
+          else
+            echo "  ok   CONFIG_DEBUG_FS off"
+          fi
+          for obj in drivers/soc/qcom/rpm_stats.o drivers/soc/qcom/rpmh_master_stat.o; do
+            if [ -f "out/${obj}" ] || grep -qE "CC[[:space:]]+${obj//./\\.}" "$RUNNER_TEMP/build.log"; then
+              echo "  ok   ${obj} compiled"
+            else
+              echo "::error::${obj} was never compiled (CONFIG_QTI_RPM_STATS_LOG / CONFIG_QTI_RPMH_API unmet?)"
+              fail=1
+            fi
+          done
+
+          # Conditional CONFIG_LLVM_POLLY verification (matches active defconfig + flavor fragment)
+          POLLY_CFG_FILES=("arch/arm64/configs/vendor/xiaomi/miatoll_defconfig")
+          if [ "$FLOW_FLAVOR" = "Vanilla" ]; then
+            POLLY_CFG_FILES+=("arch/arm64/configs/vendor/xiaomi/flow_vanilla.config")
+          fi
+          POLLY_DEFCONFIG=$({ grep -hE '^(CONFIG_LLVM_POLLY=[yn]|# CONFIG_LLVM_POLLY is not set)$' "${POLLY_CFG_FILES[@]}" 2>/dev/null || true; } | tail -n 1)
+          if [ "$POLLY_DEFCONFIG" = "CONFIG_LLVM_POLLY=y" ]; then
+            if grep -qx "CONFIG_LLVM_POLLY=y" out/.config && \
+               ! grep -qF "CONFIG_LLVM_POLLY=y but" "$RUNNER_TEMP/build.log" && \
+               { [ ! -f out/init/.main.o.cmd ] || grep -qE -- '-mllvm[[:space:]]+-polly([[:space:]]|$)' out/init/.main.o.cmd; }; then
+              echo "  ok   CONFIG_LLVM_POLLY=y active in out/.config and compiler flags"
+            else
+              echo "::error::CONFIG_LLVM_POLLY=y requested in defconfig but inactive in out/.config or compiler flags"
+              fail=1
+            fi
+          else
+            if grep -qx "CONFIG_LLVM_POLLY=y" out/.config; then
+              echo "::error::CONFIG_LLVM_POLLY must stay off in out/.config (disabled in defconfig)"
+              fail=1
+            elif [ -f out/init/.main.o.cmd ] && grep -qE -- '-mllvm[[:space:]]+-polly([[:space:]]|$)' out/init/.main.o.cmd; then
+              echo "::error::Polly compiler flags found in out/init/.main.o.cmd despite CONFIG_LLVM_POLLY disabled"
+              fail=1
+            else
+              echo "  ok   CONFIG_LLVM_POLLY disabled in out/.config and compiler flags"
+            fi
+          fi
 
           if grep -qE '^[[:space:]]+qcom_smem_state_update_bits\(smem_state, AWAKE_BIT, 0\);' kernel/power/suspend.c; then
             echo "  ok   suspend.c clears AWAKE_BIT before enter_state"
