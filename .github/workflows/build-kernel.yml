@@ -121,10 +121,11 @@ jobs:
           sudo apt-get update -y
           sudo apt-get install -y --no-install-recommends \
             clang lld llvm zip ccache pigz zstd bc bison flex \
-            libssl-dev libelf-dev lz4 lzop
+            libssl-dev libelf-dev lz4 lzop sparse
           echo "--- fallback toolchain (only used if Neutron is unreachable) ---"
           clang --version | head -1
           ld.lld --version | head -1
+          sparse --version | head -1
 
       - name: Restore Neutron Clang
         id: neutron-cache
@@ -877,6 +878,444 @@ jobs:
 
           exit $fail
 
+      - name: Run diff-only sparse static analysis (${{ matrix.flavor }})
+        id: sparse-check
+        if: success()
+        run: |
+          set -euo pipefail
+          SUMMARY_FILE="${GITHUB_STEP_SUMMARY:-/dev/null}"
+          SPARSE_LOG="${RUNNER_TEMP}/sparse.log"
+          SPARSE_COMPAT_H="${RUNNER_TEMP}/sparse-compat.h"
+          SPARSE_TARGETS_FILE="${RUNNER_TEMP}/sparse-targets.txt"
+          SPARSE_META_FILE="${RUNNER_TEMP}/sparse-meta.env"
+          SPARSE_MAX_HEADER_TARGETS="${SPARSE_MAX_HEADER_TARGETS:-20}"
+          : > "$SPARSE_LOG"
+          : > "$SPARSE_TARGETS_FILE"
+
+          set_sparse_outputs() {
+            if [ -n "${GITHUB_OUTPUT:-}" ]; then
+              printf 'has_warnings=%s\nhas_diagnostics=%s\n' "$1" "$2" >> "$GITHUB_OUTPUT"
+            fi
+          }
+
+          if ! command -v sparse >/dev/null 2>&1; then
+            echo "::error::sparse binary not found in PATH"
+            set_sparse_outputs false false
+            exit 1
+          fi
+
+          if [ ! -f out/.config ]; then
+            echo "::error::out/.config is missing; kernel build must complete before sparse analysis"
+            set_sparse_outputs false false
+            exit 1
+          fi
+
+          HEAD_SHA=$(git rev-parse HEAD)
+          CUR_REF="${GITHUB_REF:-$(git symbolic-ref -q HEAD 2>/dev/null || true)}"
+          IS_SHALLOW=$(git rev-parse --is-shallow-repository 2>/dev/null || echo false)
+          FETCH_REF="$CUR_REF"
+          case "$FETCH_REF" in
+            refs/heads/*|refs/tags/*) ;;
+            *) FETCH_REF="$HEAD_SHA" ;;
+          esac
+
+          # actions/checkout@v4 defaults to shallow fetch-depth: 1; fetch origin/main
+          # and deepen the active branch shallowly when needed to compute merge-base.
+          if git remote get-url origin >/dev/null 2>&1; then
+            if [ "$CUR_REF" != "refs/heads/main" ]; then
+              if ! git rev-parse --verify -q refs/remotes/origin/main >/dev/null 2>&1; then
+                git fetch --no-tags --depth=50 origin +refs/heads/main:refs/remotes/origin/main >/dev/null 2>&1 || true
+              fi
+              if git rev-parse --verify -q refs/remotes/origin/main >/dev/null 2>&1 && \
+                 ! git merge-base origin/main HEAD >/dev/null 2>&1 && \
+                 [ "$IS_SHALLOW" = "true" ]; then
+                git fetch --no-tags --deepen=50 origin "$FETCH_REF" >/dev/null 2>&1 || true
+              fi
+            else
+              if ! git rev-parse --verify -q HEAD~1 >/dev/null 2>&1 && [ "$IS_SHALLOW" = "true" ]; then
+                git fetch --no-tags --deepen=2 origin "$FETCH_REF" >/dev/null 2>&1 || true
+              fi
+            fi
+          fi
+
+          BASE_SHA=""
+          BASE_LABEL=""
+          if [ "$CUR_REF" != "refs/heads/main" ]; then
+            if git rev-parse --verify -q refs/remotes/origin/main >/dev/null 2>&1; then
+              MB=$(git merge-base origin/main HEAD 2>/dev/null || true)
+              if [ -n "$MB" ] && [ "$MB" != "$HEAD_SHA" ]; then
+                BASE_SHA="$MB"
+                BASE_LABEL="merge-base(origin/main, HEAD)"
+              fi
+            fi
+            if [ -z "$BASE_SHA" ] && git rev-parse --verify -q refs/heads/main >/dev/null 2>&1; then
+              MB=$(git merge-base main HEAD 2>/dev/null || true)
+              if [ -n "$MB" ] && [ "$MB" != "$HEAD_SHA" ]; then
+                BASE_SHA="$MB"
+                BASE_LABEL="merge-base(main, HEAD)"
+              fi
+            fi
+          fi
+          if [ -z "$BASE_SHA" ] && git rev-parse --verify -q HEAD~1 >/dev/null 2>&1; then
+            BASE_SHA=$(git rev-parse HEAD~1)
+            BASE_LABEL="HEAD~1 (fallback)"
+          fi
+
+          if [ -z "$BASE_SHA" ]; then
+            echo "No diff base available (single-commit shallow/offline checkout); skipping sparse check."
+            {
+              echo "### Sparse diff-only check (${FLOW_FLAVOR:-unknown})"
+              echo
+              echo "- Status: **PASS (skipped — no parent/base commit available in shallow/offline clone)**"
+            } | tee -a "$SUMMARY_FILE"
+            set_sparse_outputs false false
+            exit 0
+          fi
+
+          export BASE_SHA SPARSE_TARGETS_FILE SPARSE_META_FILE SPARSE_MAX_HEADER_TARGETS
+          python3 - << 'PY'
+          import os
+          import posixpath
+          import re
+          import subprocess
+
+          base_sha = os.environ["BASE_SHA"]
+          targets_file = os.environ["SPARSE_TARGETS_FILE"]
+          meta_file = os.environ["SPARSE_META_FILE"]
+          max_hdr_targets = max(0, int(os.environ.get("SPARSE_MAX_HEADER_TARGETS", "20")))
+
+          EXCLUDED_PREFIXES = (
+              "tools/",
+              "scripts/",
+              "samples/",
+              "Documentation/",
+              "AnyKernel/",
+              "AnyKernel3/",
+              "KernelSU/",
+              ".github/",
+              "usr/",
+              "assets/",
+          )
+          EXCLUDED_OUT_DIRS = {
+              "tools",
+              "scripts",
+              "samples",
+              "Documentation",
+              "AnyKernel",
+              "AnyKernel3",
+              "KernelSU",
+              ".github",
+              "usr",
+              "assets",
+              ".tmp_versions",
+              ".thinlto-cache",
+          }
+
+          def is_kernel_src_path(path: str) -> bool:
+              if not path or path.startswith("/") or ".." in path.split("/"):
+                  return False
+              if any(path.startswith(pref) for pref in EXCLUDED_PREFIXES):
+                  return False
+              if path.startswith("arch/") and not path.startswith("arch/arm64/"):
+                  return False
+              return os.path.isfile(path)
+
+          raw = subprocess.check_output(
+              [
+                  "git",
+                  "-c",
+                  "core.quotepath=false",
+                  "diff",
+                  "--no-renames",
+                  "--name-only",
+                  "-z",
+                  "--diff-filter=ACM",
+                  f"{base_sha}..HEAD",
+              ]
+          )
+          changed = [p.decode("utf-8", "surrogateescape") for p in raw.split(b"\0") if p]
+
+          changed_c = []
+          changed_h = []
+          for p in changed:
+              if not is_kernel_src_path(p):
+                  continue
+              if p.endswith(".c"):
+                  changed_c.append(p)
+              elif p.endswith(".h"):
+                  changed_h.append(p)
+
+          direct_targets = set()
+          unbuilt_c = []
+          for c_path in sorted(set(changed_c)):
+              obj_path = c_path[:-2] + ".o"
+              if os.path.isfile(os.path.join("out", obj_path)):
+                  direct_targets.add(obj_path)
+              else:
+                  unbuilt_c.append(c_path)
+
+          header_candidates = []
+          if changed_h and os.path.isdir("out"):
+              changed_h_set = set(changed_h)
+              global_specs = set()
+              for h_path in changed_h_set:
+                  global_specs.add(h_path)
+                  if h_path.startswith("include/uapi/"):
+                      global_specs.add(h_path[len("include/"):])
+                      global_specs.add(h_path[len("include/uapi/"):])
+                  elif h_path.startswith("include/"):
+                      global_specs.add(h_path[len("include/"):])
+                  elif h_path.startswith("arch/arm64/include/uapi/"):
+                      global_specs.add(h_path[len("arch/arm64/include/"):])
+                      global_specs.add(h_path[len("arch/arm64/include/uapi/"):])
+                  elif h_path.startswith("arch/arm64/include/"):
+                      global_specs.add(h_path[len("arch/arm64/include/"):])
+                  if "/include/" in h_path:
+                      sub = h_path.split("/include/", 1)[1]
+                      global_specs.add(sub)
+                      if sub.startswith("uapi/"):
+                          global_specs.add(sub[len("uapi/"):])
+
+              built_pairs = []
+              for root, dirs, files in os.walk("out"):
+                  rel_root = os.path.relpath(root, "out")
+                  if rel_root == ".":
+                      dirs[:] = sorted(d for d in dirs if d not in EXCLUDED_OUT_DIRS)
+                      rel_prefix = ""
+                  else:
+                      rel_prefix = rel_root.replace(os.sep, "/")
+                      if rel_prefix == "arch":
+                          dirs[:] = [d for d in sorted(dirs) if d == "arm64"]
+                      else:
+                          dirs.sort()
+                  for fn in sorted(files):
+                      if not fn.endswith(".o") or fn.startswith("."):
+                          continue
+                      obj_rel = f"{rel_prefix}/{fn}" if rel_prefix else fn
+                      if obj_rel in direct_targets:
+                          continue
+                      c_rel = obj_rel[:-2] + ".c"
+                      if is_kernel_src_path(c_rel):
+                          built_pairs.append((obj_rel, c_rel))
+
+              inc_re = re.compile(r'^\s*#\s*include\s*[<"]([^">]+)[>"]', re.M)
+              for obj_rel, c_rel in built_pairs:
+                  try:
+                      with open(c_rel, "r", encoding="utf-8", errors="ignore") as f:
+                          src_text = f.read()
+                  except OSError:
+                      continue
+                  c_dir = posixpath.dirname(c_rel)
+                  matched = False
+                  for m in inc_re.finditer(src_text):
+                      inc = m.group(1).strip()
+                      inc_norm = posixpath.normpath(inc)
+                      rel_resolved = posixpath.normpath(posixpath.join(c_dir, inc)) if c_dir else inc_norm
+                      if inc_norm in global_specs or rel_resolved in changed_h_set:
+                          matched = True
+                          break
+                  if matched:
+                      header_candidates.append(obj_rel)
+
+          header_selected = header_candidates[:max_hdr_targets]
+          header_truncated = max(0, len(header_candidates) - len(header_selected))
+          targets = sorted(direct_targets) + header_selected
+
+          with open(targets_file, "w", encoding="utf-8") as f:
+              for t in targets:
+                  f.write(t + "\n")
+
+          with open(meta_file, "w", encoding="utf-8") as f:
+              f.write(f"CHANGED_C_COUNT={len(set(changed_c))}\n")
+              f.write(f"CHANGED_H_COUNT={len(set(changed_h))}\n")
+              f.write(f"DIRECT_TARGET_COUNT={len(direct_targets)}\n")
+              f.write(f"UNBUILT_C_COUNT={len(unbuilt_c)}\n")
+              f.write(f"HEADER_TOTAL_COUNT={len(header_candidates)}\n")
+              f.write(f"HEADER_TARGET_COUNT={len(header_selected)}\n")
+              f.write(f"HEADER_TRUNCATED_COUNT={header_truncated}\n")
+              f.write(f"TOTAL_TARGET_COUNT={len(targets)}\n")
+          PY
+
+          # shellcheck disable=SC1090
+          source "$SPARSE_META_FILE"
+          BASE_SHORT=$(git rev-parse --short "$BASE_SHA")
+          HEAD_SHORT=$(git rev-parse --short "$HEAD_SHA")
+
+          if [ "$TOTAL_TARGET_COUNT" -eq 0 ]; then
+            echo "Sparse diff-only check: 0 built kernel .o targets for ${BASE_SHORT}..${HEAD_SHORT} (changed .c=${CHANGED_C_COUNT}, .h=${CHANGED_H_COUNT}, unbuilt .c=${UNBUILT_C_COUNT}) -> clean no-op PASS"
+            {
+              echo "### Sparse diff-only check (${FLOW_FLAVOR:-unknown})"
+              echo
+              echo "| item | value |"
+              echo "|---|---|"
+              echo "| base | \`${BASE_SHORT}\` (${BASE_LABEL}) .. \`${HEAD_SHORT}\` |"
+              echo "| changed kernel sources | ${CHANGED_C_COUNT} \`.c\`, ${CHANGED_H_COUNT} \`.h\` (${UNBUILT_C_COUNT} unbuilt \`.c\` skipped) |"
+              echo "| checked \`.o\` targets | 0 |"
+              echo "| verdict | **PASS (no-op: 0 built kernel targets affected)** |"
+            } | tee -a "$SUMMARY_FILE"
+            set_sparse_outputs false false
+            exit 0
+          fi
+
+          # Compatibility shim so sparse 0.6.x cleanly parses modern Clang builtin headers
+          # (<stdarg.h>, <stddef.h>, <stdbool.h>, <limits.h>) without modifying Makefile.
+          cat > "$SPARSE_COMPAT_H" << 'EOF'
+          #ifndef __has_include
+          #define __has_include(x) 0
+          #endif
+          #ifndef __has_include_next
+          #define __has_include_next(x) 0
+          #endif
+          #ifndef __building_module
+          #define __building_module(x) 0
+          #endif
+          #ifndef __has_extension
+          #define __has_extension(x) 0
+          #endif
+          #ifndef __has_c_attribute
+          #define __has_c_attribute(x) 0
+          #endif
+          EOF
+
+          TOOLCHAIN_BIN=""
+          if [ -n "${NEUTRON_DIR:-}" ] && [ -x "${NEUTRON_DIR}/bin/clang" ]; then
+            TOOLCHAIN_BIN="${NEUTRON_DIR}/bin"
+            export PATH="${TOOLCHAIN_BIN}:$PATH"
+          elif [ -x /usr/bin/clang ]; then
+            TOOLCHAIN_BIN="/usr/bin"
+          elif command -v clang >/dev/null 2>&1; then
+            TOOLCHAIN_BIN="$(dirname "$(command -v clang)")"
+          else
+            TOOLCHAIN_BIN="/usr/bin"
+          fi
+          CCACHE_BIN=""
+          if command -v ccache >/dev/null 2>&1; then
+            CCACHE_BIN="ccache "
+          fi
+
+          export ARCH=arm64
+          export KBUILD_BUILD_HOST=android-build
+          export KBUILD_BUILD_USER="${KBUILD_BUILD_USER:-bagaasadit}"
+          NPROC=$(nproc --all 2>/dev/null || nproc 2>/dev/null || echo 2)
+
+          mapfile -t TARGETS < "$SPARSE_TARGETS_FILE"
+          echo "Running Kbuild C=2 CHECK=sparse on ${#TARGETS[@]} target(s): ${TARGETS[*]}"
+
+          set +e
+          make -j"$(( NPROC + 2 ))" O=out \
+            C=2 \
+            CHECK=sparse \
+            CF="--arch=arm64 -fdiagnostic-prefix -include ${SPARSE_COMPAT_H}" \
+            ARCH=arm64 \
+            LLVM=1 \
+            LLVM_IAS=1 \
+            CC="${CCACHE_BIN}${TOOLCHAIN_BIN}/clang" \
+            HOSTCC="${CCACHE_BIN}${TOOLCHAIN_BIN}/clang" \
+            HOSTCXX="${TOOLCHAIN_BIN}/clang++" \
+            CLANG_TRIPLE=aarch64-linux-gnu- \
+            CROSS_COMPILE=aarch64-linux-gnu- \
+            LD="${TOOLCHAIN_BIN}/ld.lld" \
+            AR="${TOOLCHAIN_BIN}/llvm-ar" \
+            NM="${TOOLCHAIN_BIN}/llvm-nm" \
+            OBJCOPY="${TOOLCHAIN_BIN}/llvm-objcopy" \
+            OBJDUMP="${TOOLCHAIN_BIN}/llvm-objdump" \
+            READELF="${TOOLCHAIN_BIN}/llvm-readelf" \
+            STRIP="${TOOLCHAIN_BIN}/llvm-strip" \
+            OBJSIZE="${TOOLCHAIN_BIN}/llvm-size" \
+            CONFIG_NO_ERROR_ON_MISMATCH=y \
+            "${TARGETS[@]}" 2>&1 | tee "$SPARSE_LOG"
+          MAKE_RC=${PIPESTATUS[0]}
+          set -e
+
+          SPARSE_ERRORS=$(grep -cE '(:[0-9]+:[0-9]+:[[:space:]]+(sparse:[[:space:]]+)?error:|^(sparse:[[:space:]]+)?(fatal )?error:)' "$SPARSE_LOG" || true)
+          SPARSE_WARNINGS=$(grep -cE ':[0-9]+:[0-9]+:[[:space:]]+(sparse:[[:space:]]+)?warning:' "$SPARSE_LOG" || true)
+          SPARSE_ERRORS="${SPARSE_ERRORS:-0}"
+          SPARSE_WARNINGS="${SPARSE_WARNINGS:-0}"
+
+          HAS_WARNINGS="false"
+          HAS_DIAGNOSTICS="false"
+          if [ "$SPARSE_WARNINGS" -gt 0 ]; then
+            HAS_WARNINGS="true"
+            HAS_DIAGNOSTICS="true"
+          fi
+          if [ "$MAKE_RC" -ne 0 ] || [ "$SPARSE_ERRORS" -gt 0 ]; then
+            HAS_DIAGNOSTICS="true"
+          fi
+          set_sparse_outputs "$HAS_WARNINGS" "$HAS_DIAGNOSTICS"
+
+          EXIT_RC=0
+          if [ "$MAKE_RC" -ne 0 ]; then
+            VERDICT="**FAIL** (make/sparse exited ${MAKE_RC})"
+            EXIT_RC=1
+          elif [ "$SPARSE_ERRORS" -gt 0 ]; then
+            VERDICT="**FAIL** (${SPARSE_ERRORS} hard sparse error(s), ${SPARSE_WARNINGS} warning(s))"
+            EXIT_RC=1
+          elif [ "$SPARSE_WARNINGS" -gt 0 ]; then
+            VERDICT="**PASS with warnings** (${SPARSE_WARNINGS} warning(s), 0 errors — non-blocking for legacy CAF warnings)"
+          else
+            VERDICT="**PASS** (0 errors, 0 warnings)"
+          fi
+
+          HDR_NOTE="${HEADER_TARGET_COUNT}"
+          if [ "$HEADER_TRUNCATED_COUNT" -gt 0 ]; then
+            HDR_NOTE="${HEADER_TARGET_COUNT} of ${HEADER_TOTAL_COUNT} (capped at ${SPARSE_MAX_HEADER_TARGETS})"
+          fi
+
+          {
+            echo "### Sparse diff-only check (${FLOW_FLAVOR:-unknown})"
+            echo
+            echo "> Policy: Kbuild \`C=2 CHECK=sparse\` checks only built \`.o\` targets for changed \`.c\`/\`.h\` files. Command failures and hard \`error:\` diagnostics fail CI; \`warning:\` diagnostics are surfaced here and uploaded as an artifact without failing builds so legacy CAF warnings in unchanged lines do not block unrelated changes."
+            echo
+            echo "| item | value |"
+            echo "|---|---|"
+            echo "| base | \`${BASE_SHORT}\` (${BASE_LABEL}) .. \`${HEAD_SHORT}\` |"
+            echo "| changed kernel sources | ${CHANGED_C_COUNT} \`.c\`, ${CHANGED_H_COUNT} \`.h\` (${UNBUILT_C_COUNT} unbuilt \`.c\` skipped) |"
+            echo "| checked \`.o\` targets | ${TOTAL_TARGET_COUNT} (direct: ${DIRECT_TARGET_COUNT}, header includers: ${HDR_NOTE}) |"
+            echo "| make exit code | \`${MAKE_RC}\` |"
+            echo "| sparse diagnostics | ${SPARSE_ERRORS} error(s), ${SPARSE_WARNINGS} warning(s) |"
+            echo "| verdict | ${VERDICT} |"
+            echo
+            echo "Checked targets (first 40):"
+            echo '```'
+            head -n 40 "$SPARSE_TARGETS_FILE"
+            echo '```'
+            if [ "$MAKE_RC" -ne 0 ] || [ "$SPARSE_ERRORS" -gt 0 ]; then
+              echo
+              echo "Hard sparse errors / failure output (first 100 lines):"
+              echo '```'
+              if ! grep -m 100 -E '(:[0-9]+:[0-9]+:[[:space:]]+(sparse:[[:space:]]+)?error:|^(sparse:[[:space:]]+)?(fatal )?error:|No rule to make target|Error [0-9]+)' "$SPARSE_LOG"; then
+                tail -n 100 "$SPARSE_LOG"
+              fi
+              echo '```'
+            fi
+            if [ "$SPARSE_WARNINGS" -gt 0 ]; then
+              echo
+              echo "Sparse warnings (first 100 lines):"
+              echo '```'
+              grep -m 100 -E ':[0-9]+:[0-9]+:[[:space:]]+(sparse:[[:space:]]+)?warning:' "$SPARSE_LOG" || true
+              echo '```'
+            fi
+          } | tee -a "$SUMMARY_FILE"
+
+          if [ "$MAKE_RC" -ne 0 ]; then
+            echo "::error::Diff-only sparse check command failed (make exit ${MAKE_RC})"
+          elif [ "$SPARSE_ERRORS" -gt 0 ]; then
+            echo "::error::Diff-only sparse check reported ${SPARSE_ERRORS} hard error(s)"
+          elif [ "$SPARSE_WARNINGS" -gt 0 ]; then
+            echo "::warning::Diff-only sparse check reported ${SPARSE_WARNINGS} warning(s) across ${TOTAL_TARGET_COUNT} target(s) (non-blocking legacy CAF policy)"
+          fi
+
+          exit "$EXIT_RC"
+
+      - name: Upload sparse report (artifact)
+        if: ${{ !cancelled() && steps.sparse-check.outputs.has_diagnostics == 'true' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: sparse-report-${{ matrix.flavor }}-run${{ github.run_number }}
+          path: ${{ runner.temp }}/sparse.log
+          if-no-files-found: ignore
+          retention-days: 30
+
       - name: Save ccache
         if: ${{ !cancelled() && steps.build.outcome != 'skipped' && steps.ccache-restore.outputs.cache-hit != 'true' && steps.ccache-restore.outputs.cache-primary-key != '' }}
         continue-on-error: true
@@ -914,6 +1353,64 @@ jobs:
         with:
           name: Flow-${{ env.FLOW_ID }}-${{ matrix.flavor }}-miatoll
           path: AnyKernel/Flow-*.zip
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Package debug symbols (vmlinux + System.map)
+        if: success()
+        run: |
+          set -euo pipefail
+          SUMMARY_FILE="${GITHUB_STEP_SUMMARY:-/dev/null}"
+          SYM_DIR="${RUNNER_TEMP}/symbols"
+          rm -rf "$SYM_DIR"
+          mkdir -p "$SYM_DIR"
+
+          for src in out/vmlinux out/System.map; do
+            if [ ! -s "$src" ]; then
+              echo "::error::Required debug symbol file missing or empty: ${src}"
+              exit 1
+            fi
+          done
+
+          zstd -9 -T0 -f out/vmlinux -o "${SYM_DIR}/vmlinux.zst"
+          zstd -9 -T0 -f out/System.map -o "${SYM_DIR}/System.map.zst"
+          zstd -tq "${SYM_DIR}/vmlinux.zst" "${SYM_DIR}/System.map.zst"
+          (
+            cd "$SYM_DIR"
+            sha256sum vmlinux.zst System.map.zst > SHA256SUMS.txt
+            sha256sum -c SHA256SUMS.txt
+          )
+
+          VMLINUX_RAW_SZ=$(du -h out/vmlinux | cut -f1)
+          VMLINUX_RAW_B=$(stat -c%s out/vmlinux)
+          VMLINUX_ZST_SZ=$(du -h "${SYM_DIR}/vmlinux.zst" | cut -f1)
+          VMLINUX_ZST_B=$(stat -c%s "${SYM_DIR}/vmlinux.zst")
+          SYSMAP_RAW_SZ=$(du -h out/System.map | cut -f1)
+          SYSMAP_RAW_B=$(stat -c%s out/System.map)
+          SYSMAP_ZST_SZ=$(du -h "${SYM_DIR}/System.map.zst" | cut -f1)
+          SYSMAP_ZST_B=$(stat -c%s "${SYM_DIR}/System.map.zst")
+          VMLINUX_SHA=$(awk '$2 == "vmlinux.zst" {print $1}' "${SYM_DIR}/SHA256SUMS.txt")
+          SYSMAP_SHA=$(awk '$2 == "System.map.zst" {print $1}' "${SYM_DIR}/SHA256SUMS.txt")
+
+          {
+            echo "### ${FLOW_TITLE:-Flow} (${FLOW_FLAVOR:-unknown}) debug symbols"
+            echo
+            echo "| file | raw size | compressed (\`zstd -9 -T0\`) | sha256 (\`.zst\`) |"
+            echo "|---|---|---|---|"
+            echo "| \`vmlinux.zst\` | ${VMLINUX_RAW_SZ} (${VMLINUX_RAW_B} B) | ${VMLINUX_ZST_SZ} (${VMLINUX_ZST_B} B) | \`${VMLINUX_SHA}\` |"
+            echo "| \`System.map.zst\` | ${SYSMAP_RAW_SZ} (${SYSMAP_RAW_B} B) | ${SYSMAP_ZST_SZ} (${SYSMAP_ZST_B} B) | \`${SYSMAP_SHA}\` |"
+          } | tee -a "$SUMMARY_FILE"
+
+      - name: Upload debug symbols (artifact)
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Flow-${{ env.FLOW_ID }}-${{ matrix.flavor }}-miatoll-symbols
+          path: |
+            ${{ runner.temp }}/symbols/vmlinux.zst
+            ${{ runner.temp }}/symbols/System.map.zst
+            ${{ runner.temp }}/symbols/SHA256SUMS.txt
           compression-level: 0
           if-no-files-found: error
           retention-days: 30
